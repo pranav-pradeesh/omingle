@@ -103,6 +103,8 @@ em{font-family:var(--serif);font-style:italic;background:var(--grad);-webkit-bac
 .hero h1{font-size:clamp(40px,6.4vw,74px);line-height:1.03;letter-spacing:-.035em;font-weight:800}
 .hero h1 em{font-weight:400}
 .lede{max-width:600px;margin:20px auto 0;color:var(--muted);font-size:17px}
+.hero-quote{display:inline-flex;align-items:center;justify-content:center;gap:8px;max-width:640px;margin:24px auto 0;padding:11px 20px;border-radius:16px;border:1px solid rgba(255,180,84,.36);background:rgba(255,180,84,.08);color:#ffe3bd;font-size:13.5px;font-weight:600;line-height:1.5;text-align:center;box-shadow:0 8px 26px rgba(0,0,0,.18)}
+.hero-quote strong{color:#ffd08a;font-weight:800}
 
 .setup{max-width:1060px;margin:0 auto;padding:0 20px}
 .setup-grid{display:grid;grid-template-columns:1.15fr .85fr;gap:18px}

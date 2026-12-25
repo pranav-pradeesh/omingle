@@ -14,6 +14,7 @@ Omegle-style anonymous chat: **text**, **video** (P2P WebRTC) and **Spy** mode, 
   - **Ask & watch**: write a question (5+ chars), get matched with two discussants, read their encrypted discussion silently; the spy can never send messages.
   - **Join as discussant**: no question needed — join another discussant and a silent spy; the question is revealed on match. Both roles can report the other party.
 - **Typing indicator, Next / Stop / Report** (3 unique reports on one IP → 10-min ban), moderated / unmoderated sections, partner profile card (ID, age, bio, shared interests).
+- **No selling exclusives**: the home page states clearly that selling exclusives is forbidden — everyone comes here to enjoy with strangers, not to buy stuff.
 - **Bot & abuse protection**: SHA-256 proof-of-work handshake, browser User-Agent gate, per-IP concurrent connection caps + per-IP connection-rate caps with auto-block, per-socket event throttle, message flood guard, payload caps, strict CSP/security headers, queue caps, stale-room sweeps.
 - **Screenshot deterrence (exam-site style)**: PrintScreen / Alt+PrintScreen / Ctrl+Shift+S / Cmd+Shift+3-4-5 / Ctrl+P / Ctrl+S / Ctrl+U / F12 / DevTools shortcuts blocked, copy / cut / context-menu / selection / drag blocked, printing disabled. *OS-level tools (Win+Shift+S snipping, phone camera, a second device) cannot be blocked by any website.*
 
