@@ -64,8 +64,10 @@ async function verifiedConnect() {
   const chal = await s._challenge;
   const ok = once(s, 'hello-ok');
   const adm = once(s, 'admission');
+  const st = once(s, 'online-stats');
   s.emit('hello', { nonce: chal.nonce, x: await solve(chal.nonce, chal.difficulty) });
-  await Promise.all([adm, ok]); // make sure the admission decision arrived before returning
+  const [, , firstStats] = await Promise.all([adm, ok, st]); // admission + live stats before returning
+  s._firstStats = firstStats;
   await sleep(1750); // server enforces a human-scale pause before the first search
   return s;
 }
@@ -154,6 +156,10 @@ async function main() {
     // 2) under-18 rejected server-side
     const A = await verifiedConnect();
     const B = await verifiedConnect();
+    assert(A._firstStats && A._firstStats.online === 1, `A first stats should report 1 online, got ${JSON.stringify(A._firstStats)}`);
+    assert(B._firstStats && B._firstStats.online === 2, `B first stats should report 2 online, got ${JSON.stringify(B._firstStats)}`);
+    assert(B._firstStats.you && B._firstStats.you.gender === null, 'own gender must be null before first search');
+    console.log('✓ live online stats: admitted connection count pushed on hello');
     const errP = once(A, 'error-msg');
     A.emit('find', { username: 'Kid', age: 15, gender: 'man', seeking: 'women', interests: [], mode: 'text', section: 'moderated' });
     const err = await errP;
@@ -204,6 +210,12 @@ async function main() {
     assert.deepStrictEqual(mA.peers.map((p) => p.id), [B.id]);
     assert.deepStrictEqual(mB.peers.map((p) => p.id), [A.id]);
     console.log('✓ matched by gender fit + shared interests, profile shared');
+
+    // live stats periodic push now includes the genders of users who searched
+    const stGender = await onceWhere(A, 'online-stats', (p) => p.byGender && p.byGender.woman >= 1 && p.byGender.man >= 1, 7000);
+    assert(stGender.online >= 2, 'online count should include both matched users');
+    assert(stGender.you && stGender.you.gender === 'woman', 'own gender flag should reflect the stored profile');
+    console.log('✓ live online stats: gender breakdown + own-gender flag update live');
 
     // 4) E2E encrypted relay: server sees ciphertext only, peer decrypts
     const keyA = await newPair();

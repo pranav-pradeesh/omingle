@@ -23,7 +23,7 @@
       <button id="ageYes" class="btn-primary">Yes, I'm 18+</button>
       <button id="ageNo" class="btn-ghost">No, take me away</button>
     </div>
-    <p class="gate-fine">⚠ Screenshot &amp; copy shortcuts are restricted in chats. In video chat you can blur your own face before it leaves your device.</p>
+    <p class="gate-fine">⚠ Screenshot &amp; copy shortcuts are restricted in chats.</p>
   </div>
 </div>
 
@@ -32,6 +32,7 @@
   <header class="topbar">
     <div class="brand"><span class="dot"></span>Omingle</div>
     <div class="top-badges">
+      <span class="badge live" id="onlineBadge" title="People online right now"><span class="live-dot" aria-hidden="true"></span><b id="onlineCount">…</b> online now</span>
       <span class="badge enc">🔒 E2E Encrypted</span>
       <span class="badge age">18+</span>
     </div>
@@ -76,6 +77,7 @@
             <option value="other">Other</option>
           </select>
         </label>
+        <p class="seek-online" id="seekOnline" aria-live="polite"></p>
         <label>Bio <span class="hint">optional · 160 chars</span>
           <textarea id="fBio" maxlength="160" rows="2" placeholder="A line about you…"></textarea>
         </label>
@@ -145,23 +147,18 @@
     <div class="chat-actions">
       <button id="btnMic" class="ctl hidden" title="Mute microphone">🎙</button>
       <button id="btnCam" class="ctl hidden" title="Toggle camera">📷</button>
-      <button id="btnBlur" class="ctl hidden" title="Blur your face on camera">🙈 Blur my face</button>
       <button id="btnReport" class="btn-ghost sm">⚠ Report</button>
       <button id="btnNext" class="btn-primary sm">Next »</button>
     </div>
   </header>
 
-  <div class="shield-note" id="shieldNote">🛡 Screenshot &amp; copy shortcuts restricted · use “Blur my face” to hide your face from strangers</div>
+  <div class="shield-note" id="shieldNote">🛡 Screenshot &amp; copy shortcuts restricted</div>
+  <div id="searchNotice" class="search-notice hidden" role="status" aria-live="polite"></div>
 
   <div class="stage" id="stage">
     <div class="video-pane hidden" id="videoPane">
       <video id="remoteVideo" autoplay playsinline></video>
       <video id="localVideo" autoplay playsinline muted></video>
-      <label class="video-blur-toggle" id="blurToggleWrap" title="Blur your own outgoing camera feed before it leaves your device">
-        <input type="checkbox" id="blurToggle" autocomplete="off">
-        <span class="vt-track" aria-hidden="true"><span class="vt-knob"></span></span>
-        <span class="vt-text">🙈 Blur my face</span>
-      </label>
       <div class="video-overlay" id="videoOverlay">Connecting securely…</div>
     </div>
 
@@ -208,21 +205,6 @@
       <button id="btnWaitRetry" class="btn-primary">Try again</button>
     </div>
     <p class="gate-fine" id="waitFine">Keep this tab open — you'll be let in automatically when an active user leaves. Closing the tab gives up your place.</p>
-  </div>
-</div>
-
-<!-- ══════════════ BLUR PROMPT (before entering video chat) ══════════════ -->
-<div id="blurGate" class="overlay hidden" role="dialog" aria-modal="true" aria-labelledby="blurTitle">
-  <div class="gate-card blur-card">
-    <div class="blur-ico">🎥</div>
-    <h1 id="blurTitle">Before you enter video chat</h1>
-    <p>Do you want to <b>blur your face</b>? Your outgoing camera feed is blurred on your device before it is sent to the stranger — they see a blurred you. You can switch this on or off anytime during the video chat.</p>
-    <p class="blur-current" id="blurCurrent"></p>
-    <div class="gate-btns blur-btns">
-      <button id="blurYes" class="btn-primary">🙈 Yes, blur my face</button>
-      <button id="blurNo" class="btn-ghost">Show my face</button>
-    </div>
-    <button id="blurCancel" class="link-btn">Cancel</button>
   </div>
 </div>
 

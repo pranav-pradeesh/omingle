@@ -1,6 +1,6 @@
 /* ═══════════════════════════════════════════════════════════════
    Omingle client — profile on device, PoW handshake, E2E chat,
-   WebRTC video, own-face blur toggle, exam-style screenshot block.
+   WebRTC video, exam-style screenshot block.
    ═══════════════════════════════════════════════════════════════ */
 (() => {
 'use strict';
@@ -10,6 +10,11 @@ const CFG = window.OMINGLE_CONFIG || {};
 const BACKEND = String(CFG.backendUrl || '').replace(/\/+$/, '');
 const SUGGESTIONS = ['Music','Travel','Gaming','Fitness','Movies','Books','Tech','Food','Art','Nightlife','Memes','Languages','Sports','Photography','Startups','Fashion'];
 const G_LABEL = { man:'Man', woman:'Woman', couple:'Couple', other:'Other' };
+const SEEK_TARGET = { men: 'man', women: 'woman', couples: 'couple', other: 'other' };
+const SEEK_NOUN = {
+  men: ['man', 'men'], women: ['woman', 'women'], couples: ['couple', 'couples'],
+  other: ['other user', 'other users'], everyone: ['person', 'people'],
+};
 
 /* ───────── state ───────── */
 const S = {
@@ -18,9 +23,10 @@ const S = {
   interests: [], role: null, peers: [], initiator: false,
   verifiedAt: 0, lastFindAt: 0, wantFind: false, findTimer: null,
   admission: 'pending',                // pending | admitted | waiting | full
+  onlineStats: null,                   // { online, byGender:{man,woman,couple,other}, you:{gender} }
   unameStatus: null, userId: '', idRetries: 0,
   rawStream: null, rawVideoTrack: null, pc: null, icePending: [], pendingSignals: [],
-  camOn: true, micOn: true, blurPref: false, blurRunning: false, blurRAF: 0, blurTrack: null,
+  camOn: true, micOn: true,
   typingSent: false, typingTimer: 0, typingHideTimer: 0,
   securedTimer: 0, lastShieldToast: 0
 };
@@ -190,79 +196,6 @@ function initShield() {
   window.addEventListener('beforeprint', (e) => { if (S.phase === 'chat') { e.preventDefault(); shieldToast(); } });
 }
 
-/* ═══════════════ self face blur (blurs YOUR outgoing camera) ═══════════════ */
-async function enableSelfBlur() {
-  if (S.blurRunning || !S.rawStream || !S.rawVideoTrack) return;
-  if (typeof HTMLCanvasElement.prototype.captureStream !== 'function') { toast('Face blur is not supported in this browser.'); return; }
-  const canvas = document.createElement('canvas');
-  canvas.width = 480; canvas.height = 360;
-  const g = canvas.getContext('2d', { alpha: false });
-  const lv = $('localVideo');
-  S.blurRunning = true;
-  const draw = () => {
-    if (!S.blurRunning) return;
-    try { g.filter = 'blur(16px) saturate(1.05)'; g.drawImage(lv, -24, -18, canvas.width + 48, canvas.height + 36); } catch {}
-    S.blurRAF = requestAnimationFrame(draw);
-  };
-  draw();
-  S.blurStream = canvas.captureStream(24);
-  S.blurTrack = S.blurStream.getVideoTracks()[0];
-  const swap = async () => {
-    const sender = S.pc && S.pc.getSenders().find((s) => s.track && s.track.kind === 'video');
-    if (sender) { try { await sender.replaceTrack(S.blurTrack); } catch {} }
-  };
-  await swap();
-  $('localVideo').classList.add('self-blurred');
-}
-async function disableSelfBlur() {
-  if (!S.blurRunning) { $('localVideo').classList.remove('self-blurred'); return; }
-  S.blurRunning = false;
-  cancelAnimationFrame(S.blurRAF);
-  const sender = S.pc && S.pc.getSenders().find((s) => s.track && s.track.kind === 'video');
-  if (sender && S.rawVideoTrack) { try { await sender.replaceTrack(S.rawVideoTrack); } catch {} }
-  if (S.blurTrack) { try { S.blurTrack.stop(); } catch {} }
-  S.blurTrack = null; S.blurStream = null;
-  $('localVideo').classList.remove('self-blurred');
-}
-function stopBlurPipeline() {
-  S.blurRunning = false;
-  cancelAnimationFrame(S.blurRAF);
-  if (S.blurTrack) { try { S.blurTrack.stop(); } catch {} }
-  S.blurTrack = null; S.blurStream = null;
-  $('localVideo').classList.remove('self-blurred');
-}
-function syncBlurButton() {
-  const b = $('btnBlur');
-  b.classList.toggle('on', !!S.blurPref);
-  b.textContent = S.blurPref ? '🙈 Face blurred' : '🙈 Blur my face';
-  const t = $('blurToggle');
-  if (t && t.checked !== !!S.blurPref) t.checked = !!S.blurPref;
-}
-async function setBlurPref(on) {
-  S.blurPref = !!on;
-  syncBlurButton(); saveProfile();
-  if (S.blurPref) await enableSelfBlur(); else await disableSelfBlur();
-}
-async function onToggleBlur() { await setBlurPref(!S.blurPref); }
-
-/* ═══════════════ pre-video blur prompt ═══════════════ */
-let blurPromptResolve = null;
-function askBlurBeforeVideo() {
-  return new Promise((resolve) => {
-    blurPromptResolve = resolve;
-    $('blurCurrent').textContent = S.blurPref
-      ? 'Your last choice: face blurred. Pick below to confirm or change it.'
-      : 'Your last choice: face visible. Pick below to confirm or change it.';
-    $('blurGate').classList.remove('hidden');
-    $('blurYes').focus();
-  });
-}
-function answerBlurPrompt(choice) { // true = blur my face, false = show my face, null = cancel
-  $('blurGate').classList.add('hidden');
-  const r = blurPromptResolve; blurPromptResolve = null;
-  if (r) r(choice);
-}
-
 /* ═══════════════ WebRTC ═══════════════ */
 const ICE = [{ urls: 'stun:stun.l.google.com:19302' }, { urls: 'stun:stun1.l.google.com:19302' }];
 
@@ -286,14 +219,6 @@ async function rtcSetup(initiator) {
   const pc = new RTCPeerConnection({ iceServers: ICE });
   S.pc = pc;
   for (const t of S.rawStream.getTracks()) pc.addTrack(t, S.rawStream);
-  if (S.blurPref) {
-    if (!S.blurRunning) await enableSelfBlur();
-    else {
-      const vs = pc.getSenders().find((s) => s.track && s.track.kind === 'video');
-      if (vs && S.blurTrack) { try { await vs.replaceTrack(S.blurTrack); } catch {} }
-      $('localVideo').classList.add('self-blurred');
-    }
-  }
 
   pc.onicecandidate = (e) => { if (e.candidate) S.socket.emit('webrtc', { data: { candidate: e.candidate.toJSON() } }); };
   pc.ontrack = (e) => { if (e.streams && e.streams[0]) $('remoteVideo').srcObject = e.streams[0]; };
@@ -343,7 +268,6 @@ async function startMedia() {
 }
 function mediaCleanup() {
   rtcCleanup();
-  stopBlurPipeline();
   if (S.rawStream) { for (const t of S.rawStream.getTracks()) { try { t.stop(); } catch {} } }
   S.rawStream = null; S.rawVideoTrack = null;
   $('localVideo').srcObject = null;
@@ -363,7 +287,6 @@ function onToggleCam() {
   if (!S.rawStream || S.mode !== 'video') return;
   S.camOn = !S.camOn;
   if (S.rawVideoTrack) S.rawVideoTrack.enabled = S.camOn;
-  if (S.blurTrack) S.blurTrack.enabled = S.camOn;
   syncMediaButtons();
 }
 
@@ -376,7 +299,6 @@ function loadProfile() {
     S.mode = ['text', 'video', 'spy'].includes(S.profile.mode) ? S.profile.mode : 'text';
     S.section = S.profile.section === 'unmoderated' ? 'unmoderated' : 'moderated';
     S.interests = Array.isArray(S.profile.interests) ? S.profile.interests.slice(0, 8) : [];
-    S.blurPref = !!S.profile.blurFace;
     S.question = S.profile.question || '';
     S.spyRole = S.profile.spyRole === 'discuss' ? 'discuss' : 'ask';
   }
@@ -391,7 +313,7 @@ function fillFormFromProfile() {
   $('fSeeking').value = ['everyone', 'men', 'women', 'couples', 'other'].includes(p.seeking) ? p.seeking : 'everyone';
   $('fQuestion').value = S.question || '';
   renderChips();
-  syncModeButtons(); syncSection(); syncBlurButton(); syncSpyRole();
+  syncModeButtons(); syncSection(); syncSpyRole();
   $('spyBox').classList.toggle('hidden', S.mode !== 'spy');
 }
 function saveProfile() {
@@ -399,7 +321,7 @@ function saveProfile() {
   store.set('omingle.profile.v1', {
     username: S.userId,
     age: p.age, bio: p.bio || '', gender: p.gender || '', seeking: p.seeking || 'everyone',
-    interests: S.interests, mode: S.mode, section: S.section, question: S.question, spyRole: S.spyRole, blurFace: S.blurPref
+    interests: S.interests, mode: S.mode, section: S.section, question: S.question, spyRole: S.spyRole
   });
 }
 function renderChips() {
@@ -518,12 +440,14 @@ function renderAdmission(info) {
     $('waitGate').classList.add('hidden');
     $('lobbyErr').textContent = '';
     if (wasWaiting) toast('✅ A slot opened up — you\'re in!');
+    renderOnlineUI();
     if (S.phase === 'searching' && S.wantFind) scheduleFind();
     return;
   }
   if (status === 'waiting') {
     S.admission = 'waiting';
     cancelSearchForWait();
+    renderOnlineUI();
     const pos = Math.max(1, parseInt(info.position, 10) || 1);
     const num = (v) => (v === undefined || v === null || v === '' || Number.isNaN(Number(v)) ? null : Number(v));
     const active = num(info.active), waiting = num(info.waiting), cap = num(info.capacity);
@@ -542,6 +466,7 @@ function renderAdmission(info) {
   if (status === 'full') {
     S.admission = 'full';
     cancelSearchForWait();
+    renderOnlineUI();
     const active = Number(info.active) || 0;
     const cap = Number(info.capacity) || 0;
     setWaitScreen({
@@ -550,6 +475,56 @@ function renderAdmission(info) {
       stats: false, spinner: false, retry: true,
     });
     $('waitFine').textContent = cap ? `Active: ${active}/${cap} · Waiting room: full` : 'The waiting room is full right now.';
+  }
+}
+
+/* ═══════════════ live online counts + selected-gender availability ═══════════════ */
+function selectedOnlineInfo() {
+  const st = S.onlineStats;
+  if (!st) return null;
+  const seeking = ($('fSeeking') && $('fSeeking').value) || 'everyone';
+  if (seeking === 'everyone') {
+    const total = Math.max(0, Number(st.online) || 0);
+    return { count: Math.max(0, total - (S.admission === 'admitted' ? 1 : 0)), seeking, everyone: true };
+  }
+  const target = SEEK_TARGET[seeking];
+  if (!target) return null;
+  let count = Math.max(0, Number((st.byGender || {})[target]) || 0);
+  // The server tells us whether our own gender is currently recorded in byGender
+  // (it is only recorded after a search), so we never count ourselves. Waiting-room
+  // users are not in the active count at all, so only subtract when admitted.
+  if (S.admission === 'admitted' && st.you && st.you.gender === target) count = Math.max(0, count - 1);
+  return { count, seeking, everyone: false };
+}
+function renderOnlineUI() {
+  const st = S.onlineStats;
+  const countEl = $('onlineCount');
+  if (countEl) countEl.textContent = st ? String(Math.max(0, Number(st.online) || 0)) : '…';
+
+  const hint = $('seekOnline');
+  const notice = $('searchNotice');
+  const info = selectedOnlineInfo();
+  if (hint) {
+    if (!info) { hint.textContent = ''; hint.className = 'seek-online'; }
+    else if (info.count > 0) {
+      const noun = SEEK_NOUN[info.seeking] || SEEK_NOUN.everyone;
+      hint.textContent = `● ${info.count} ${info.count === 1 ? noun[0] : noun[1]} online now`;
+      hint.className = 'seek-online ok';
+    } else {
+      const noun = SEEK_NOUN[info.seeking] || SEEK_NOUN.everyone;
+      hint.textContent = info.everyone ? '⚠ No one else is online right now' : `⚠ No ${noun[1]} are online right now`;
+      hint.className = 'seek-online warn';
+    }
+  }
+  if (notice) {
+    if (S.phase === 'searching' && S.admission === 'admitted' && info && info.count === 0) {
+      const noun = SEEK_NOUN[info.seeking] || SEEK_NOUN.everyone;
+      const none = info.everyone ? 'No one else is online right now' : `No ${noun[1]} are online right now`;
+      notice.textContent = `⚠ ${none} — you'll be connected the moment someone joins.`;
+      notice.classList.remove('hidden');
+    } else {
+      notice.classList.add('hidden');
+    }
   }
 }
 
@@ -620,12 +595,12 @@ function enterSearch() {
   if (S.mode === 'video') {
     vp.classList.remove('hidden'); stage.classList.add('video-mode');
     $('localVideo').srcObject = S.rawStream;
-    if (S.blurPref && S.rawStream) enableSelfBlur(); // blur preview/outgoing track before match too
     videoOverlay('Finding a stranger…');
   } else {
     vp.classList.add('hidden'); stage.classList.remove('video-mode');
   }
   setStatus('Finding a stranger…', false);
+  renderOnlineUI();
 }
 
 function onMatched(m) {
@@ -633,13 +608,13 @@ function onMatched(m) {
   S.phase = 'chat'; S.mode = m.mode; S.role = m.role || 'discussant'; S.initiator = !!m.initiator;
   S.peers = Array.isArray(m.peers) ? m.peers : [];
   closeEnded(); clearLog(); hideTyping();
+  renderOnlineUI();
 
   const vp = $('videoPane'), stage = $('stage');
   const isVideo = m.mode === 'video';
   vp.classList.toggle('hidden', !isVideo); stage.classList.toggle('video-mode', isVideo);
   $('btnMic').classList.toggle('hidden', !isVideo);
   $('btnCam').classList.toggle('hidden', !isVideo);
-  $('btnBlur').classList.toggle('hidden', !isVideo);
   $('btnReport').classList.remove('hidden');
 
   // partner card
@@ -736,17 +711,20 @@ function goLobby() {
   closeEnded(); mediaCleanup(); Sec.reset('', []);
   $('btnStart').disabled = false; $('btnStart').textContent = 'Start searching';
   showView('lobby');
+  renderOnlineUI();
 }
 function endChat(title, text) {
   S.wantFind = false; S.phase = 'ended'; S.role = null;
   Sec.reset('', []); rtcCleanup(); hideTyping();
   $('ovTitle').textContent = title; $('ovText').textContent = text;
   $('chatOverlay').classList.remove('hidden');
+  renderOnlineUI();
 }
 
 function showBan(until) {
   S.wantFind = false; S.phase = 'banned';
   mediaCleanup(); showView('lobby'); $('lobby').classList.add('hidden');
+  renderOnlineUI();
   const gate = $('banGate'); gate.classList.remove('hidden');
   const tick = () => {
     const left = Math.max(0, (until || 0) - Date.now());
@@ -775,6 +753,18 @@ function bindSocket(sock) {
   });
 
   sock.on('admission', (info) => { if (info && typeof info === 'object') renderAdmission(info); });
+
+  sock.on('online-stats', (st) => {
+    if (!st || typeof st !== 'object') return;
+    const by = st.byGender && typeof st.byGender === 'object' ? st.byGender : {};
+    const n = (v) => Math.max(0, parseInt(v, 10) || 0);
+    S.onlineStats = {
+      online: n(st.online),
+      byGender: { man: n(by.man), woman: n(by.woman), couple: n(by.couple), other: n(by.other) },
+      you: st.you && typeof st.you === 'object' ? { gender: st.you.gender || null } : null,
+    };
+    renderOnlineUI();
+  });
 
   sock.on('username-status', (st) => {
     if (!st || typeof st !== 'object') return;
@@ -825,7 +815,7 @@ function bindSocket(sock) {
   sock.on('error-msg', ({ message, code } = {}) => {
     if (S.phase === 'lobby' || S.phase === 'searching') $('lobbyErr').textContent = message || '';
     toast(message || 'Something went wrong.');
-    if (S.phase === 'searching') { S.wantFind = false; clearTimeout(S.findTimer); S.findTimer = null; $('btnStart').disabled = false; $('btnStart').textContent = 'Start searching'; showView('lobby'); S.phase = 'lobby'; }
+    if (S.phase === 'searching') { S.wantFind = false; clearTimeout(S.findTimer); S.findTimer = null; $('btnStart').disabled = false; $('btnStart').textContent = 'Start searching'; showView('lobby'); S.phase = 'lobby'; renderOnlineUI(); }
   });
 
   sock.on('disconnect', (reason) => {
@@ -888,22 +878,13 @@ function onStart() {
   if (!$('fConsent').checked) { $('lobbyErr').textContent = 'Please confirm you are 18+ and agree to the rules.'; return; }
   if (spyAsker && S.question.length < 5) { $('lobbyErr').textContent = 'Write a question (at least 5 characters) for the two strangers to discuss — or switch to “Join as discussant”.'; return; }
 
-  S.profile = { username, age, bio, gender, seeking, interests: S.interests, mode: S.mode, section: S.section, question: S.question, spyRole: S.spyRole, blurFace: S.blurPref };
+  S.profile = { username, age, bio, gender, seeking, interests: S.interests, mode: S.mode, section: S.section, question: S.question, spyRole: S.spyRole };
   saveProfile();
 
   $('btnStart').disabled = true; $('btnStart').textContent = 'Starting…';
 
   const go = async () => {
     if (S.mode === 'video') {
-      // Always ask before entering video chat whether they want their face blurred.
-      const blurChoice = await askBlurBeforeVideo();
-      if (blurChoice === null) {
-        $('btnStart').disabled = false; $('btnStart').textContent = 'Start searching'; return;
-      }
-      if (S.admission !== 'admitted') {
-        $('btnStart').disabled = false; $('btnStart').textContent = 'Start searching'; return;
-      }
-      await setBlurPref(blurChoice);
       const ok = await startMedia();
       if (!ok) { $('btnStart').disabled = false; $('btnStart').textContent = 'Start searching'; $('lobbyErr').textContent = 'Camera & microphone access is required for video chat. Allow it, or pick Text chat.'; return; }
     }
@@ -952,17 +933,7 @@ function initUI() {
   });
   renderSuggestions();
   $('btnStart').onclick = onStart;
-
-  // pre-video blur prompt
-  $('blurYes').onclick = () => answerBlurPrompt(true);
-  $('blurNo').onclick = () => answerBlurPrompt(false);
-  $('blurCancel').onclick = () => answerBlurPrompt(null);
-  $('blurGate').addEventListener('click', (e) => { if (e.target === $('blurGate')) answerBlurPrompt(null); });
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && !$('blurGate').classList.contains('hidden')) answerBlurPrompt(null);
-  });
-  // blur toggle overlaid on the video section (kept in sync with the header button)
-  $('blurToggle').addEventListener('change', () => { setBlurPref($('blurToggle').checked); });
+  $('fSeeking').addEventListener('change', renderOnlineUI);
 
   // waiting room: retry after being rejected because the queue was full
   $('btnWaitRetry').onclick = () => {
@@ -990,7 +961,6 @@ function initUI() {
   $('btnAgain').onclick = () => { closeEnded(); requestFind(); };
   $('btnMic').onclick = onToggleMic;
   $('btnCam').onclick = onToggleCam;
-  $('btnBlur').onclick = onToggleBlur;
 
   $('btnReport').onclick = () => {
     if (S.phase !== 'chat' || !S.socket) return;
@@ -1045,6 +1015,7 @@ function initUI() {
   renderUsernameStatus(null);
   loadProfile();
   $('fUsername').value = S.userId;
+  renderOnlineUI();
 }
 
 /* ═══════════════ boot ═══════════════ */

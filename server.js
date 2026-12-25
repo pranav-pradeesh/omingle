@@ -95,6 +95,7 @@ const MAX_ACTIVE_USERS = envInt('MAX_ACTIVE_USERS', 100, 1, 1_000_000);
 const MAX_WAITING_USERS = envInt('MAX_WAITING_USERS', 1000, 0, 1_000_000);
 const ADMIT_TTL_MS = USER_TTL_MS;  // active-slot lease, refreshed by the heartbeat
 const QUEUE_PUSH_MS = 2500;        // waiting-position push interval
+const STATS_PUSH_MS = 4000;        // live online-count push interval (only while this node has verified clients)
 const ROOM_MAX_AGE = 2 * 60 * 60 * 1000;
 const USERNAME_MAX = 24;
 const USERNAME_TAKEN_SAMPLE = 12;
@@ -290,6 +291,31 @@ function emitAdmitted(ids) {
   }
 }
 
+/* Live public counters: admitted connected users + their gender breakdown.
+   Each local client also gets `you.gender` (the gender currently stored for it,
+   or null before its first search), so the client can exclude itself when
+   checking whether anyone of its chosen gender is online. */
+function onlineStatsPayload(base, entry) {
+  return {
+    online: base.online,
+    byGender: { ...base.byGender },
+    you: { gender: (entry && entry.user && entry.user.gender) || null },
+  };
+}
+async function pushOnlineStats(targetIds = null) {
+  const base = await store.onlineStats(Date.now());
+  if (targetIds) {
+    for (const id of targetIds) {
+      const c = localClients.get(id);
+      if (c && c.socket && c.socket.connected) c.socket.emit('online-stats', onlineStatsPayload(base, c));
+    }
+    return;
+  }
+  for (const c of localClients.values()) {
+    if (c.verified && c.socket && c.socket.connected) c.socket.emit('online-stats', onlineStatsPayload(base, c));
+  }
+}
+
 function sharedWith(me, other) {
   return (me.interests || []).filter((i) => (other.interests || []).includes(i));
 }
@@ -456,7 +482,7 @@ io.on('connection', (socket) => {
     msgTimes: [],
     findAt: 0,
   };
-  const localEntry = { socket, ip, token, verified: false, admission: 'pending' };
+  const localEntry = { socket, ip, token, verified: false, admission: 'pending', user };
   localClients.set(socket.id, localEntry);
 
   /* ---- proof-of-work handshake ---- */
@@ -535,6 +561,10 @@ io.on('connection', (socket) => {
     if (adm.status === 'full') {
       // Waiting room is full too: free this connection so it does not sit idle.
       socket.disconnect(true);
+      return;
+    }
+    try { await pushOnlineStats([user.id]); } catch (e) {
+      console.error('[hello:stats]', e && e.message ? e.message : e);
     }
   }));
 
@@ -924,6 +954,26 @@ const queuePushTimer = setInterval(async () => {
 }, QUEUE_PUSH_MS);
 queuePushTimer.unref();
 
+// Push live online counters to this node's verified clients (lobby, waiting, searching, chat).
+let statsPushBusy = false;
+const statsPushTimer = setInterval(async () => {
+  if (statsPushBusy) return;
+  let hasVerified = false;
+  for (const c of localClients.values()) {
+    if (c.verified && c.socket && c.socket.connected) { hasVerified = true; break; }
+  }
+  if (!hasVerified) return;
+  statsPushBusy = true;
+  try {
+    await pushOnlineStats();
+  } catch (e) {
+    console.error('[stats:push]', e && e.message ? e.message : e);
+  } finally {
+    statsPushBusy = false;
+  }
+}, STATS_PUSH_MS);
+statsPushTimer.unref();
+
 let sweepBusy = false;
 const sweepTimer = setInterval(async () => {
   if (sweepBusy) return;
@@ -949,6 +999,7 @@ async function shutdown() {
   clearInterval(heartbeatTimer);
   clearInterval(sweepTimer);
   clearInterval(queuePushTimer);
+  clearInterval(statsPushTimer);
   // Release this node's admission slots/places so a restart or redeploy does not leave
   // ghost entries in Redis that would block new users for the lease duration.
   try {

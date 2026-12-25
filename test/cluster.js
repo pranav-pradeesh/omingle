@@ -247,6 +247,16 @@ async function main() {
     assert.deepStrictEqual(mB.peers.map((p) => p.id), [A.id]);
     console.log('✓ users on different nodes are matched and profiles/shared interests delivered');
 
+    // live online stats are computed from shared Redis state and pushed by each node
+    const statsPred = (p) => p && p.online === 2 && p.byGender && p.byGender.woman === 1 && p.byGender.man === 1;
+    const [statsA, statsB] = await Promise.all([
+      onceWhere(A, 'online-stats', statsPred, 10000),
+      onceWhere(B, 'online-stats', statsPred, 10000),
+    ]);
+    assert(statsA.you && statsA.you.gender === 'woman', 'node 1 stats must flag own gender');
+    assert(statsB.you && statsB.you.gender === 'man', 'node 2 stats must flag own gender');
+    console.log('✓ live online stats: shared online count + gender breakdown + own-gender flag pushed across nodes');
+
     /* ── 3. cross-node E2E key exchange + ciphertext relay ── */
     const keyA = await newPair();
     const keyB = await newPair();
@@ -304,6 +314,9 @@ async function main() {
     assert.strictEqual(qcConn.admission.active, 2);
     assert.strictEqual(qcConn.admission.waiting, 1);
     assert.strictEqual(qcConn.admission.capacity, 2);
+    const waitStats = await onceWhere(QC, 'online-stats', statsPred, 10000);
+    assert(waitStats.you && waitStats.you.gender === null, 'waiting client own gender should be null');
+    console.log('✓ live online stats: waiting-room user is not counted in the online total');
 
     const qdConn = await verifiedConnectFull(0);
     const QD = qdConn.s; sockets.push(QD);
