@@ -7,6 +7,7 @@ const path = require('path');
 const assert = require('assert');
 const { webcrypto } = require('crypto');
 const { io } = require('socket.io-client');
+const { scoreMatch } = require('../lib/matching');
 
 const subtle = webcrypto.subtle;
 const PORT = 3107;
@@ -42,20 +43,29 @@ const once = (s, evt, ms = 5000) => new Promise((resolve, reject) => {
   const t = setTimeout(() => reject(new Error(`timeout waiting for "${evt}"`)), ms);
   s.once(evt, (p) => { clearTimeout(t); resolve(p); });
 });
+// Wait for an event that matches a predicate (other same-name events are ignored).
+const onceWhere = (s, evt, pred, ms = 7000) => new Promise((resolve, reject) => {
+  const h = (p) => { if (pred(p)) { clearTimeout(t); s.off(evt, h); resolve(p); } };
+  const t = setTimeout(() => { s.off(evt, h); reject(new Error(`timeout waiting for "${evt}" matching condition`)); }, ms);
+  s.on(evt, h);
+});
 
 function rawConnect() {
   return new Promise((resolve, reject) => {
     const s = io(URL, { transports: ['websocket'], extraHeaders: { 'user-agent': UA }, reconnection: false });
+    // Register immediately: the server sends `challenge` right after connecting.
+    s._challenge = new Promise((res) => s.once('challenge', res));
     s.on('connect', () => resolve(s));
     s.on('connect_error', (e) => reject(new Error('connect_error: ' + e.message)));
   });
 }
 async function verifiedConnect() {
   const s = await rawConnect();
-  const chal = await once(s, 'challenge');
+  const chal = await s._challenge;
   const ok = once(s, 'hello-ok');
+  const adm = once(s, 'admission');
   s.emit('hello', { nonce: chal.nonce, x: await solve(chal.nonce, chal.difficulty) });
-  await ok;
+  await Promise.all([adm, ok]); // make sure the admission decision arrived before returning
   await sleep(1750); // server enforces a human-scale pause before the first search
   return s;
 }
@@ -63,6 +73,16 @@ function claim(sock, username) {
   const p = once(sock, 'username-status');
   sock.emit('username-claim', { username });
   return p;
+}
+// Verify and also capture the server's admission-queue decision (hello-ok + admission).
+async function verifiedConnectFull() {
+  const s = await rawConnect();
+  const chal = await s._challenge;
+  const ok = once(s, 'hello-ok');
+  const adm = once(s, 'admission');
+  s.emit('hello', { nonce: chal.nonce, x: await solve(chal.nonce, chal.difficulty) });
+  const [admission] = await Promise.all([adm, ok]);
+  return { s, admission };
 }
 
 const pairCtx = (a, b) => `omingle-v1|${[a, b].sort().join('|')}`;
@@ -79,8 +99,32 @@ async function derive(myPriv, peerPubB64) {
 }
 
 async function main() {
+  // 0) strict gender preference: only mutual choices can connect; waiting never widens
+  const longAgo = Date.now() - 10 * 60 * 1000;
+  const prof = (over = {}) => ({ gender: 'man', seeking: 'women', interests: [], joinedAt: Date.now(), ...over });
+  assert(scoreMatch(prof({ gender: 'woman', seeking: 'men' }), prof(), Date.now()) > 0, 'mutual choice must score');
+  assert(scoreMatch(prof({ gender: 'woman', seeking: 'everyone' }), prof(), Date.now()) > 0, 'choosing Everyone accepts all genders');
+  assert.strictEqual(
+    scoreMatch(prof({ seeking: 'women' }), prof({ gender: 'man', seeking: 'men', joinedAt: longAgo }), Date.now()),
+    -1, 'one-way acceptance must not override the other user\'s choice, even after waiting'
+  );
+  assert.strictEqual(
+    scoreMatch(prof({ seeking: 'women', joinedAt: longAgo }), prof({ gender: 'man', seeking: 'men', joinedAt: longAgo }), Date.now()),
+    -1, 'two non-matching gender choices never connect even after long waits'
+  );
+  assert.strictEqual(
+    scoreMatch(prof({ gender: 'woman', seeking: 'women', joinedAt: longAgo }), prof({ seeking: 'everyone', joinedAt: longAgo }), Date.now()),
+    -1, 'a woman-seeking-women user must never be auto-widened to a man'
+  );
+  console.log('✓ strict gender match: only mutual choices connect; waiting never widens to other genders');
+
   const srv = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
-    env: { ...process.env, PORT: String(PORT), POW_DIFFICULTY: '12', ALLOWED_ORIGINS: '*' },
+    env: {
+      ...process.env,
+      PORT: String(PORT), POW_DIFFICULTY: '12', ALLOWED_ORIGINS: '*',
+      // Active-slot cap 3 (A, B, C below) + waiting room of 1, so queue behaviour is testable.
+      MAX_ACTIVE_USERS: '3', MAX_WAITING_USERS: '1',
+    },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let srvLog = '';
@@ -227,7 +271,43 @@ async function main() {
     assert.strictEqual(spySpoke, false, 'the spy must not be able to send messages');
     console.log('✓ spy mode: asker (spy) matched with two discussants; spy cannot speak');
 
-    A.close(); B.close(); C.close();
+    // 7) admission queue: 3 active slots are full (A, B, C); D waits, E is rejected (queue full)
+    const dConn = await verifiedConnectFull();
+    const D = dConn.s;
+    assert.strictEqual(dConn.admission.status, 'waiting', '4th concurrent user must wait in the queue');
+    assert.strictEqual(dConn.admission.position, 1, 'first waiter is at position 1');
+    assert.strictEqual(dConn.admission.capacity, 3);
+    assert.strictEqual(dConn.admission.active, 3);
+    assert.strictEqual(dConn.admission.waiting, 1);
+
+    const eConn = await verifiedConnectFull();
+    const E = eConn.s;
+    assert.strictEqual(eConn.admission.status, 'full', 'user beyond the waiting-room cap must be rejected');
+    for (let i = 0; i < 30 && E.connected; i++) await sleep(100);
+    assert.strictEqual(E.connected, false, 'queue-full socket must be disconnected');
+
+    await sleep(1800); // server enforces FIND_MIN_MS after verification
+    const waitErrP = once(D, 'error-msg');
+    D.emit('find', { username: 'Dana', age: 24, bio: 'queued', gender: 'man', seeking: 'women', interests: ['music'], mode: 'text', section: 'moderated' });
+    const waitErr = await waitErrP;
+    assert.strictEqual(waitErr.code, 'WAITING', 'waiting user must not be able to search');
+    console.log('✓ admission queue: extra user waits at #1, queue-full rejected + disconnected, waiting user cannot search');
+
+    // Active user C leaves -> D is admitted; D can then search and match with A
+    const dAdmP = onceWhere(D, 'admission', (p) => p && p.status === 'admitted', 8000);
+    C.close();
+    const dAdm = await dAdmP;
+    assert.strictEqual(dAdm.status, 'admitted');
+    const againA = once(A, 'matched');
+    const againD = once(D, 'matched');
+    A.emit('find', { username: 'Alice', age: 25, bio: 'hi', gender: 'woman', seeking: 'everyone', interests: [], mode: 'text', section: 'moderated' });
+    D.emit('find', { username: 'Dana', age: 24, bio: 'queued', gender: 'man', seeking: 'women', interests: [], mode: 'text', section: 'moderated' });
+    const [am, dm] = await Promise.all([againA, againD]);
+    assert.strictEqual(dm.partner.username, 'Alice');
+    assert.strictEqual(am.partner.username, 'Dana');
+    console.log('✓ admission queue: leaving frees the slot, next waiter is admitted and can match');
+
+    A.close(); B.close(); D.close();
     console.log('\nALL SMOKE TESTS PASSED');
   } finally {
     stop();

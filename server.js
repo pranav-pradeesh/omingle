@@ -39,6 +39,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { Server } = require('socket.io');
 const { createStore, queueNameFor, RECENT_PAIR_MS } = require('./lib/store');
+const { scoreMatch } = require('./lib/matching');
 
 const app = express();
 app.disable('x-powered-by');
@@ -83,6 +84,17 @@ const BAN_MS = 10 * 60 * 1000;
 const REPORTS_TO_BAN = 3;
 const MAX_QUEUE = Math.max(1, parseInt(process.env.MAX_QUEUE || (IS_REDIS ? '1000000' : '5000'), 10));
 const MATCH_SAMPLE = Math.min(Math.max(parseInt(process.env.MATCH_SAMPLE || '48', 10), 4), 256);
+// Admission queue: at most MAX_ACTIVE_USERS sockets are admitted at once; everyone else
+// waits in FIFO order (up to MAX_WAITING_USERS) and is admitted as soon as an active user leaves.
+function envInt(name, def, min, max) {
+  const n = parseInt(process.env[name] ?? '', 10);
+  if (!Number.isFinite(n)) return def;
+  return Math.min(Math.max(n, min), max);
+}
+const MAX_ACTIVE_USERS = envInt('MAX_ACTIVE_USERS', 100, 1, 1_000_000);
+const MAX_WAITING_USERS = envInt('MAX_WAITING_USERS', 1000, 0, 1_000_000);
+const ADMIT_TTL_MS = USER_TTL_MS;  // active-slot lease, refreshed by the heartbeat
+const QUEUE_PUSH_MS = 2500;        // waiting-position push interval
 const ROOM_MAX_AGE = 2 * 60 * 60 * 1000;
 const USERNAME_MAX = 24;
 const USERNAME_TAKEN_SAMPLE = 12;
@@ -129,8 +141,9 @@ app.get('/healthz', async (_req, res) => {
 });
 
 /* ------------------------------ transport-level gate ------------------------------ */
-// Frontend runs on a separate host (Vercel). Set ALLOWED_ORIGINS=https://your-app.vercel.app
-// in the environment to lock it down; every connection still passes PoW + limits.
+// The frontend is served by this same server on Render, so set
+// ALLOWED_ORIGINS=https://your-service.onrender.com in production; every connection
+// still passes PoW + limits.
 const allowedOrigins = (process.env.ALLOWED_ORIGINS || '*')
   .split(',')
   .map((s) => s.trim())
@@ -241,7 +254,7 @@ async function usernameResponse(uid, rawName, { claim = true } = {}) {
 }
 
 /* ------------------------------ local client tracking ------------------------------ */
-const localClients = new Map(); // socket.id -> { socket, ip, token, verified }
+const localClients = new Map(); // socket.id -> { socket, ip, token, verified, admission }
 let roomSeq = 0;
 function newRoomId() {
   return `r${NODE_ID}-${++roomSeq}-${crypto.randomBytes(3).toString('hex')}`;
@@ -255,53 +268,27 @@ function publicUser(u) {
   };
 }
 
-/* ------------------------------ matchmaking ------------------------------ */
-function acceptsSeeking(seeking, gender) {
-  switch (seeking) {
-    case 'everyone': return true;
-    case 'men': return gender === 'man';
-    case 'women': return gender === 'woman';
-    case 'couples': return gender === 'couple';
-    case 'other': return gender === 'other';
-    default: return false;
+const otherMembers = (room, senderId) => (room.members || []).filter((m) => m.id !== senderId);
+
+/* ------------------------------ admission queue (waiting room) ------------------------------ */
+function admissionCfg() {
+  return { maxActive: MAX_ACTIVE_USERS, maxWaiting: MAX_WAITING_USERS, ttlMs: ADMIT_TTL_MS };
+}
+function admissionPayload(adm) {
+  const base = { active: adm.active, waiting: adm.waiting, capacity: MAX_ACTIVE_USERS };
+  if (adm.status === 'waiting') return { status: 'waiting', position: adm.position, ...base };
+  return { status: adm.status, ...base };
+}
+// A slot was freed (or a node crashed and its lease expired): tell the promoted socket(s).
+// io.to(id) reaches the socket even when another node owns it (Socket.IO id room + Redis adapter).
+function emitAdmitted(ids) {
+  if (!ids || !ids.length) return;
+  for (const id of ids) {
+    const c = localClients.get(id);
+    if (c) c.admission = 'admitted';
+    io.to(id).emit('admission', { status: 'admitted', capacity: MAX_ACTIVE_USERS });
   }
 }
-
-function interestOverlap(a, b) {
-  const A = a.interests || [];
-  const B = b.interests || [];
-  if (!A.length && !B.length) return 0.5;  // neutral: neither tagged
-  if (!A.length || !B.length) return 0.25; // slight penalty for mismatched effort
-  let shared = 0;
-  for (const i of A) if (B.includes(i)) shared++;
-  return shared / Math.min(A.length, B.length);
-}
-
-/**
- * Match quality score; -1 means "do not match (yet)".
- *  - Bidirectional gender preference is the strongest signal (weight 3).
- *  - One-way accepted preference unlocks after 45s of waiting (weight 1.5).
- *  - After 90s fairness wins so nobody waits forever (weight 0.5).
- *  - Shared interests add up to +1.5, wait time adds a starvation bonus.
- */
-function scoreMatch(a, b, now) {
-  const aWants = acceptsSeeking(a.seeking, b.gender);
-  const bWants = acceptsSeeking(b.seeking, a.gender);
-  const waitA = Math.max(0, (now - (a.joinedAt || now)) / 1000);
-  const waitB = Math.max(0, (now - (b.joinedAt || now)) / 1000);
-
-  let base;
-  if (aWants && bWants) base = 3;
-  else if ((aWants || bWants) && (waitA > 45 || waitB > 45)) base = 1.5;
-  else if (waitA > 90 || waitB > 90) base = 0.5;
-  else return -1;
-
-  const overlap = interestOverlap(a, b);
-  const starvation = 0.02 * Math.min(Math.max(waitA, waitB), 60);
-  return base + 1.5 * overlap + starvation;
-}
-
-const otherMembers = (room, senderId) => (room.members || []).filter((m) => m.id !== senderId);
 
 function sharedWith(me, other) {
   return (me.interests || []).filter((i) => (other.interests || []).includes(i));
@@ -469,7 +456,7 @@ io.on('connection', (socket) => {
     msgTimes: [],
     findAt: 0,
   };
-  const localEntry = { socket, ip, token, verified: false };
+  const localEntry = { socket, ip, token, verified: false, admission: 'pending' };
   localClients.set(socket.id, localEntry);
 
   /* ---- proof-of-work handshake ---- */
@@ -531,6 +518,24 @@ io.on('connection', (socket) => {
       return;
     }
     socket.emit('hello-ok', {});
+
+    // Admission queue: only MAX_ACTIVE_USERS sockets are admitted at once. Extras join a
+    // FIFO waiting room and are promoted automatically when an active user disconnects.
+    let adm;
+    try {
+      adm = await store.joinAdmission(user.id, { now: Date.now(), ...admissionCfg() });
+    } catch (e) {
+      console.error('[hello:admission]', e && e.message ? e.message : e);
+      socket.disconnect(true);
+      return;
+    }
+    localEntry.admission = adm.status;
+    socket.emit('admission', admissionPayload(adm));
+    if (adm.promoted && adm.promoted.length) emitAdmitted(adm.promoted);
+    if (adm.status === 'full') {
+      // Waiting room is full too: free this connection so it does not sit idle.
+      socket.disconnect(true);
+    }
   }));
 
   /* ---- live username availability + reservation (lobby) ---- */
@@ -544,6 +549,23 @@ io.on('connection', (socket) => {
   socket.on('find', serial(async (raw = {}) => {
     if (!verified || Date.now() - verifiedAt < FIND_MIN_MS) return; // no instant bot searches
     if (Date.now() - user.findAt < 800) return;                     // debounce
+
+    // Only admitted sockets (holding an active slot) may search.
+    let admitted = false;
+    try {
+      admitted = await store.isAdmitted(user.id, Date.now());
+    } catch (e) {
+      console.error('[find:admission]', e && e.message ? e.message : e);
+      socket.emit('error-msg', { message: 'Service temporarily busy. Try again.' });
+      return;
+    }
+    if (!admitted) {
+      socket.emit('error-msg', {
+        message: 'You are still in the waiting room — you\'ll be let in automatically when someone leaves.',
+        code: 'WAITING',
+      });
+      return;
+    }
 
     const gender = String(raw.gender || '');
     const seeking = String(raw.seeking || '');
@@ -814,6 +836,16 @@ io.on('connection', (socket) => {
     } catch (e) {
       console.error('[disconnect]', e && e.message ? e.message : e);
     }
+    if (verified) {
+      try {
+        // Leaving (closing tab / losing connection / being banned) frees the active slot or
+        // waiting place and immediately admits the next person in line.
+        const promoted = await store.leaveAdmission(user.id, { now: Date.now(), maxActive: MAX_ACTIVE_USERS, ttlMs: ADMIT_TTL_MS });
+        emitAdmitted(promoted);
+      } catch (e) {
+        console.error('[disconnect:admission]', e && e.message ? e.message : e);
+      }
+    }
     try { await store.releaseConnection(ip, token); } catch {}
   }));
 });
@@ -830,10 +862,18 @@ const heartbeatTimer = setInterval(async () => {
       conns.push({ ip: c.ip, token: c.token });
       if (c.verified) ids.push(id);
     }
+    const now = Date.now();
     await Promise.allSettled([
-      ids.length ? store.heartbeat(ids, USER_TTL_MS) : Promise.resolve(),
+      ids.length ? store.heartbeat(ids, USER_TTL_MS, now) : Promise.resolve(),
       conns.length ? store.touchConnections(conns, CONN_TTL_MS) : Promise.resolve(),
     ]);
+    // Safety net for crashed nodes: reclaim expired active-slot leases and admit waiters.
+    try {
+      const promoted = await store.promoteAdmission({ now: Date.now(), maxActive: MAX_ACTIVE_USERS, ttlMs: ADMIT_TTL_MS });
+      emitAdmitted(promoted);
+    } catch (e) {
+      console.error('[admission:sweep]', e && e.message ? e.message : e);
+    }
   } catch (e) {
     console.error('[heartbeat]', e && e.message ? e.message : e);
   } finally {
@@ -841,6 +881,48 @@ const heartbeatTimer = setInterval(async () => {
   }
 }, HEARTBEAT_MS);
 heartbeatTimer.unref();
+
+// Push fresh queue positions (and catch any missed promotion) to this node's waiting sockets.
+let queuePushBusy = false;
+const queuePushTimer = setInterval(async () => {
+  if (queuePushBusy) return;
+  const waiters = [];
+  for (const [id, c] of localClients) if (c.verified && c.admission === 'waiting') waiters.push(id);
+  if (!waiters.length) return;
+  queuePushBusy = true;
+  try {
+    const snap = await store.admissionPositions(waiters, Date.now());
+    for (let i = 0; i < waiters.length; i++) {
+      const id = waiters[i];
+      const entry = localClients.get(id);
+      if (!entry || entry.admission !== 'waiting') continue;
+      const pos = snap.positions[i];
+      if (pos === 0) {
+        entry.admission = 'admitted';
+        io.to(id).emit('admission', { status: 'admitted', active: snap.active, waiting: snap.waiting, capacity: MAX_ACTIVE_USERS });
+      } else if (pos > 0) {
+        io.to(id).emit('admission', { status: 'waiting', position: pos, active: snap.active, waiting: snap.waiting, capacity: MAX_ACTIVE_USERS });
+      } else {
+        // Vanished from both sets (e.g. lease expired during a long stall): re-join the queue.
+        try {
+          const adm = await store.joinAdmission(id, { now: Date.now(), ...admissionCfg() });
+          if (!localClients.has(id)) continue;
+          entry.admission = adm.status;
+          io.to(id).emit('admission', admissionPayload(adm));
+          if (adm.promoted && adm.promoted.length) emitAdmitted(adm.promoted);
+          if (adm.status === 'full') entry.socket.disconnect(true);
+        } catch (e) {
+          console.error('[queue:rejoin]', e && e.message ? e.message : e);
+        }
+      }
+    }
+  } catch (e) {
+    console.error('[queue:push]', e && e.message ? e.message : e);
+  } finally {
+    queuePushBusy = false;
+  }
+}, QUEUE_PUSH_MS);
+queuePushTimer.unref();
 
 let sweepBusy = false;
 const sweepTimer = setInterval(async () => {
@@ -866,6 +948,24 @@ async function shutdown() {
   stopping = true;
   clearInterval(heartbeatTimer);
   clearInterval(sweepTimer);
+  clearInterval(queuePushTimer);
+  // Release this node's admission slots/places so a restart or redeploy does not leave
+  // ghost entries in Redis that would block new users for the lease duration.
+  try {
+    const ids = [...localClients.keys()];
+    if (ids.length) {
+      const cleanup = (async () => {
+        await store.dropAdmission(ids);
+        const promoted = await store.promoteAdmission({
+          now: Date.now(), maxActive: MAX_ACTIVE_USERS, ttlMs: ADMIT_TTL_MS,
+        });
+        emitAdmitted(promoted);
+      })().catch((e) => console.error('[shutdown:admission]', e && e.message ? e.message : e));
+      await Promise.race([cleanup, new Promise((r) => setTimeout(r, 1500))]);
+    }
+  } catch (e) {
+    console.error('[shutdown]', e && e.message ? e.message : e);
+  }
   try { io.close(); } catch {}
   try { server.close(); } catch {}
   try { await store.close(); } catch {}
@@ -887,7 +987,9 @@ async function main() {
   server.listen(PORT, () => {
     console.log(
       `Omingle running on http://localhost:${PORT}${useSsl ? ' (TLS)' : ''} · ` +
-      `PoW ${POW_DIFFICULTY} · ${store.mode} mode${IS_REDIS ? ` (${NODE_ID})` : ''}`
+      `PoW ${POW_DIFFICULTY} · ${store.mode} mode · ` +
+      `queue ${MAX_ACTIVE_USERS} active + ${MAX_WAITING_USERS} waiting` +
+      `${IS_REDIS ? ` (${NODE_ID})` : ''}`
     );
   });
 }

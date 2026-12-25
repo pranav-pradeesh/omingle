@@ -17,6 +17,7 @@ const S = {
   profile: null, mode: 'text', section: 'moderated', question: '', spyRole: 'ask',
   interests: [], role: null, peers: [], initiator: false,
   verifiedAt: 0, lastFindAt: 0, wantFind: false, findTimer: null,
+  admission: 'pending',                // pending | admitted | waiting | full
   unameStatus: null, userId: '', idRetries: 0,
   rawStream: null, rawVideoTrack: null, pc: null, icePending: [], pendingSignals: [],
   camOn: true, micOn: true, blurPref: false, blurRunning: false, blurRAF: 0, blurTrack: null,
@@ -234,11 +235,32 @@ function syncBlurButton() {
   const b = $('btnBlur');
   b.classList.toggle('on', !!S.blurPref);
   b.textContent = S.blurPref ? '🙈 Face blurred' : '🙈 Blur my face';
+  const t = $('blurToggle');
+  if (t && t.checked !== !!S.blurPref) t.checked = !!S.blurPref;
 }
-async function onToggleBlur() {
-  S.blurPref = !S.blurPref;
+async function setBlurPref(on) {
+  S.blurPref = !!on;
   syncBlurButton(); saveProfile();
   if (S.blurPref) await enableSelfBlur(); else await disableSelfBlur();
+}
+async function onToggleBlur() { await setBlurPref(!S.blurPref); }
+
+/* ═══════════════ pre-video blur prompt ═══════════════ */
+let blurPromptResolve = null;
+function askBlurBeforeVideo() {
+  return new Promise((resolve) => {
+    blurPromptResolve = resolve;
+    $('blurCurrent').textContent = S.blurPref
+      ? 'Your last choice: face blurred. Pick below to confirm or change it.'
+      : 'Your last choice: face visible. Pick below to confirm or change it.';
+    $('blurGate').classList.remove('hidden');
+    $('blurYes').focus();
+  });
+}
+function answerBlurPrompt(choice) { // true = blur my face, false = show my face, null = cancel
+  $('blurGate').classList.add('hidden');
+  const r = blurPromptResolve; blurPromptResolve = null;
+  if (r) r(choice);
 }
 
 /* ═══════════════ WebRTC ═══════════════ */
@@ -473,6 +495,64 @@ function cycleUserId() {
   if (S.idRetries <= 8) emitUsernameClaim();
 }
 
+/* ═══════════════ admission queue / waiting room ═══════════════ */
+function setWaitScreen({ title, text, stats, spinner, retry }) {
+  $('waitTitle').textContent = title;
+  $('waitText').textContent = text;
+  $('waitStats').classList.toggle('hidden', !stats);
+  $('waitSpinner').classList.toggle('hidden', !spinner);
+  $('waitBtns').classList.toggle('hidden', !retry);
+  $('waitGate').classList.remove('hidden');
+}
+function cancelSearchForWait() {
+  if (S.phase !== 'searching') return;
+  S.wantFind = false; clearTimeout(S.findTimer); S.findTimer = null;
+  $('btnStart').disabled = false; $('btnStart').textContent = 'Start searching';
+  S.phase = 'lobby'; showView('lobby');
+}
+function renderAdmission(info) {
+  const status = info && info.status;
+  if (status === 'admitted') {
+    const wasWaiting = S.admission === 'waiting';
+    S.admission = 'admitted';
+    $('waitGate').classList.add('hidden');
+    $('lobbyErr').textContent = '';
+    if (wasWaiting) toast('✅ A slot opened up — you\'re in!');
+    if (S.phase === 'searching' && S.wantFind) scheduleFind();
+    return;
+  }
+  if (status === 'waiting') {
+    S.admission = 'waiting';
+    cancelSearchForWait();
+    const pos = Math.max(1, parseInt(info.position, 10) || 1);
+    const num = (v) => (v === undefined || v === null || v === '' || Number.isNaN(Number(v)) ? null : Number(v));
+    const active = num(info.active), waiting = num(info.waiting), cap = num(info.capacity);
+    $('waitId').textContent = S.userId || '—';
+    $('waitPos').textContent = '#' + pos;
+    $('waitWaiting').textContent = waiting === null ? '–' : String(waiting);
+    $('waitActive').textContent = active === null ? '–' : (cap ? `${active}/${cap}` : String(active));
+    $('waitFine').textContent = 'Keep this tab open — you\'ll be let in automatically when an active user leaves. Closing the tab gives up your place.';
+    setWaitScreen({
+      title: 'You\'re in the waiting room',
+      text: 'Omingle is full right now. You\'ll be let in the moment someone leaves.',
+      stats: true, spinner: true, retry: false,
+    });
+    return;
+  }
+  if (status === 'full') {
+    S.admission = 'full';
+    cancelSearchForWait();
+    const active = Number(info.active) || 0;
+    const cap = Number(info.capacity) || 0;
+    setWaitScreen({
+      title: 'Omingle is at capacity',
+      text: 'Every active spot and every waiting place is taken right now. Try again in a few seconds.',
+      stats: false, spinner: false, retry: true,
+    });
+    $('waitFine').textContent = cap ? `Active: ${active}/${cap} · Waiting room: full` : 'The waiting room is full right now.';
+  }
+}
+
 /* ═══════════════ views ═══════════════ */
 function showView(name) {
   $('lobby').classList.toggle('hidden', name !== 'lobby');
@@ -540,6 +620,7 @@ function enterSearch() {
   if (S.mode === 'video') {
     vp.classList.remove('hidden'); stage.classList.add('video-mode');
     $('localVideo').srcObject = S.rawStream;
+    if (S.blurPref && S.rawStream) enableSelfBlur(); // blur preview/outgoing track before match too
     videoOverlay('Finding a stranger…');
   } else {
     vp.classList.add('hidden'); stage.classList.remove('video-mode');
@@ -634,7 +715,7 @@ function scheduleFind() {
   const wait = Math.max(0, S.verifiedAt + 1700 - now, (S.lastFindAt || 0) + 1000 - now);
   S.findTimer = setTimeout(() => {
     S.findTimer = null;
-    if (!S.wantFind || S.phase !== 'searching' || !sock.connected || !S.profile) return;
+    if (!S.wantFind || S.phase !== 'searching' || S.admission !== 'admitted' || !sock.connected || !S.profile) return;
     S.lastFindAt = Date.now();
     const p = S.profile;
     sock.emit('find', {
@@ -644,7 +725,10 @@ function scheduleFind() {
     });
   }, wait);
 }
-function requestFind() { S.wantFind = true; enterSearch(); scheduleFind(); }
+function requestFind() {
+  if (S.admission !== 'admitted') return;
+  S.wantFind = true; enterSearch(); scheduleFind();
+}
 
 function goLobby() {
   S.wantFind = false; clearTimeout(S.findTimer); S.findTimer = null;
@@ -689,6 +773,8 @@ function bindSocket(sock) {
       endChat('Connection lost', 'You were disconnected from the chat. Jump back in?');
     }
   });
+
+  sock.on('admission', (info) => { if (info && typeof info === 'object') renderAdmission(info); });
 
   sock.on('username-status', (st) => {
     if (!st || typeof st !== 'object') return;
@@ -737,12 +823,16 @@ function bindSocket(sock) {
   sock.on('rate-limit', () => toast('Slow down — you are sending messages too fast.'));
 
   sock.on('error-msg', ({ message, code } = {}) => {
+    if (S.phase === 'lobby' || S.phase === 'searching') $('lobbyErr').textContent = message || '';
     toast(message || 'Something went wrong.');
     if (S.phase === 'searching') { S.wantFind = false; clearTimeout(S.findTimer); S.findTimer = null; $('btnStart').disabled = false; $('btnStart').textContent = 'Start searching'; showView('lobby'); S.phase = 'lobby'; }
   });
 
-  sock.on('disconnect', () => {
+  sock.on('disconnect', (reason) => {
     S.verifiedAt = 0;
+    if (S.admission === 'waiting' && !$('waitGate').classList.contains('hidden') && reason !== 'io server disconnect') {
+      $('waitText').textContent = 'Connection lost — reconnecting…';
+    }
     if (S.phase === 'chat') {
       S.pendingAfterReconnect = true;
       setStatus('Connection lost — reconnecting…', false);
@@ -753,7 +843,12 @@ function bindSocket(sock) {
   sock.on('connect', () => {
     if (S.phase === 'searching' && S.wantFind) scheduleFind();
   });
-  sock.on('connect_error', () => { if (S.phase === 'searching') setStatus('Waking chat server…', false); });
+  sock.on('connect_error', () => {
+    if (S.phase === 'searching') setStatus('Waking chat server…', false);
+    if (S.admission === 'pending' && !$('waitGate').classList.contains('hidden')) {
+      $('waitText').textContent = 'Connection lost — retrying…';
+    }
+  });
 }
 
 async function bootSocket() {
@@ -771,6 +866,14 @@ async function bootSocket() {
 /* ═══════════════ lobby interactions ═══════════════ */
 function onStart() {
   $('lobbyErr').textContent = '';
+  if (S.admission !== 'admitted') {
+    $('lobbyErr').textContent = S.admission === 'full'
+      ? 'Omingle is at capacity right now — try again shortly.'
+      : S.admission === 'waiting'
+        ? 'You\'re still in the waiting room — you\'ll be let in automatically when someone leaves.'
+        : 'Still connecting you to Omingle — try again in a moment.';
+    return;
+  }
   const username = S.userId;
   const age = parseInt($('fAge').value, 10);
   const bio = $('fBio').value.trim().slice(0, 160);
@@ -792,6 +895,15 @@ function onStart() {
 
   const go = async () => {
     if (S.mode === 'video') {
+      // Always ask before entering video chat whether they want their face blurred.
+      const blurChoice = await askBlurBeforeVideo();
+      if (blurChoice === null) {
+        $('btnStart').disabled = false; $('btnStart').textContent = 'Start searching'; return;
+      }
+      if (S.admission !== 'admitted') {
+        $('btnStart').disabled = false; $('btnStart').textContent = 'Start searching'; return;
+      }
+      await setBlurPref(blurChoice);
       const ok = await startMedia();
       if (!ok) { $('btnStart').disabled = false; $('btnStart').textContent = 'Start searching'; $('lobbyErr').textContent = 'Camera & microphone access is required for video chat. Allow it, or pick Text chat.'; return; }
     }
@@ -841,12 +953,39 @@ function initUI() {
   renderSuggestions();
   $('btnStart').onclick = onStart;
 
+  // pre-video blur prompt
+  $('blurYes').onclick = () => answerBlurPrompt(true);
+  $('blurNo').onclick = () => answerBlurPrompt(false);
+  $('blurCancel').onclick = () => answerBlurPrompt(null);
+  $('blurGate').addEventListener('click', (e) => { if (e.target === $('blurGate')) answerBlurPrompt(null); });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !$('blurGate').classList.contains('hidden')) answerBlurPrompt(null);
+  });
+  // blur toggle overlaid on the video section (kept in sync with the header button)
+  $('blurToggle').addEventListener('change', () => { setBlurPref($('blurToggle').checked); });
+
+  // waiting room: retry after being rejected because the queue was full
+  $('btnWaitRetry').onclick = () => {
+    if (!S.socket) return;
+    S.admission = 'pending';
+    $('waitId').textContent = S.userId || '—';
+    $('waitFine').textContent = 'Checking for an open spot…';
+    setWaitScreen({ title: 'Rejoining the queue…', text: 'Checking for an open spot.', stats: false, spinner: true, retry: false });
+    if (!S.socket.connected) S.socket.connect();
+  };
+
   // chat controls
   $('btnNext').onclick = () => {
     if (S.phase === 'chat' && S.socket) { S.socket.emit('next'); }
     else if (S.phase === 'ended' && S.socket) { requestFind(); }
   };
-  $('btnStop').onclick = () => { if (S.phase === 'chat' && S.socket) S.socket.emit('stop'); goLobby(); };
+  $('btnStop').onclick = () => {
+    if (S.socket) {
+      if (S.phase === 'chat') S.socket.emit('stop');
+      else if (S.phase === 'searching') S.socket.emit('cancel-find'); // leave the queue (keeps our active slot)
+    }
+    goLobby();
+  };
   $('btnBack').onclick = () => { if (S.phase === 'chat' && S.socket) S.socket.emit('stop'); goLobby(); };
   $('btnAgain').onclick = () => { closeEnded(); requestFind(); };
   $('btnMic').onclick = onToggleMic;

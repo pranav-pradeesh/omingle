@@ -7,6 +7,7 @@
  *   - matchmaking pairs users connected to different nodes
  *   - E2E key exchange + encrypted message relay cross nodes
  *   - Next re-queues both members across nodes
+ *   - admission queue: active cap shared across nodes, FIFO waiting room, cross-node promotion
  *   - 3 unique reports across nodes ban + disconnect the target on the other node
  *
  * Run:  REDIS_URL=rediss://... npm run test:cluster
@@ -61,6 +62,12 @@ const once = (s, evt, ms = 7000) => new Promise((resolve, reject) => {
   const t = setTimeout(() => reject(new Error(`timeout waiting for "${evt}"`)), ms);
   s.once(evt, (p) => { clearTimeout(t); resolve(p); });
 });
+// Wait for an event matching a predicate (e.g. ignore periodic waiting-position updates).
+const onceWhere = (s, evt, pred, ms = 8000) => new Promise((resolve, reject) => {
+  const h = (p) => { if (pred(p)) { clearTimeout(t); s.off(evt, h); resolve(p); } };
+  const t = setTimeout(() => { s.off(evt, h); reject(new Error(`timeout waiting for "${evt}" matching condition`)); }, ms);
+  s.on(evt, h);
+});
 
 function rawConnect(nodeIndex) {
   return new Promise((resolve, reject) => {
@@ -77,10 +84,22 @@ async function verifiedConnect(nodeIndex) {
   const s = await rawConnect(nodeIndex);
   const chal = await s._challenge;
   const ok = once(s, 'hello-ok');
+  const adm = once(s, 'admission');
   s.emit('hello', { nonce: chal.nonce, x: await solve(chal.nonce, chal.difficulty) });
-  await ok;
+  const [, admission] = await Promise.all([ok, adm]);
+  assert.strictEqual(admission.status, 'admitted', 'expected an active slot'); // no accidental queueing in cluster tests
   await sleep(1750); // server enforces a human-scale pause before the first search
   return s;
+}
+// Verify and capture the admission-queue decision that follows hello-ok.
+async function verifiedConnectFull(nodeIndex) {
+  const s = await rawConnect(nodeIndex);
+  const chal = await s._challenge;
+  const ok = once(s, 'hello-ok');
+  const adm = once(s, 'admission');
+  s.emit('hello', { nonce: chal.nonce, x: await solve(chal.nonce, chal.difficulty) });
+  const [admission] = await Promise.all([adm, ok]);
+  return { s, admission };
 }
 function claim(sock, username) {
   const p = once(sock, 'username-status');
@@ -136,6 +155,10 @@ async function main() {
         ALLOWED_ORIGINS: '*',
         MAX_QUEUE: '100',
         MATCH_SAMPLE: '16',
+        // Only 2 active slots + 2 waiting places: every test below uses at most 2 concurrent
+        // active users, and the queue test fills all 4 (+1 rejected) across the two nodes.
+        MAX_ACTIVE_USERS: '2',
+        MAX_WAITING_USERS: '2',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -150,6 +173,16 @@ async function main() {
 
   const sockets = [];
   const connect = async (nodeIndex) => { const s = await verifiedConnect(nodeIndex); sockets.push(s); return s; };
+  // Connect and wait until this socket actually holds an active admission slot.
+  const connectAdmitted = async (nodeIndex) => {
+    const { s, admission } = await verifiedConnectFull(nodeIndex);
+    sockets.push(s);
+    if (admission.status !== 'admitted') {
+      assert.strictEqual(admission.status, 'waiting', `unexpected admission status: ${admission.status}`);
+      await onceWhere(s, 'admission', (p) => p && p.status === 'admitted', 9000);
+    }
+    return s;
+  };
 
   let errorLogged = false;
   try {
@@ -261,34 +294,85 @@ async function main() {
     A.emit('stop');
     await stoppedA;
     console.log('✓ Next atomically re-queues both members across nodes (recent-pair cooldown respected)');
-    A.close(); B.close();
-    await sleep(500);
 
-    /* ── 5. reports across nodes ── */
-    const T = await connect(0);
-    const [R1, R2, R3] = await Promise.all([connect(1), connect(1), connect(1)]);
-    const reporters = [R1, R2, R3];
-    const rNames = ['RepOne', 'RepTwo', 'RepThree'];
+    /* ── 5. admission queue across nodes ── */
+    // A (node 1) and B (node 2) still hold the only 2 active slots.
+    const qcConn = await verifiedConnectFull(1);
+    const QC = qcConn.s; sockets.push(QC);
+    assert.strictEqual(qcConn.admission.status, 'waiting', 'first extra user must wait');
+    assert.strictEqual(qcConn.admission.position, 1);
+    assert.strictEqual(qcConn.admission.active, 2);
+    assert.strictEqual(qcConn.admission.waiting, 1);
+    assert.strictEqual(qcConn.admission.capacity, 2);
+
+    const qdConn = await verifiedConnectFull(0);
+    const QD = qdConn.s; sockets.push(QD);
+    assert.strictEqual(qdConn.admission.status, 'waiting', 'second extra user must wait');
+    assert.strictEqual(qdConn.admission.position, 2);
+    assert.strictEqual(qdConn.admission.active, 2);
+    assert.strictEqual(qdConn.admission.waiting, 2);
+
+    const qeConn = await verifiedConnectFull(0);
+    const QE = qeConn.s;
+    assert.strictEqual(qeConn.admission.status, 'full', 'user beyond the waiting-room cap must be rejected');
+    for (let i = 0; i < 30 && QE.connected; i++) await sleep(100);
+    assert.strictEqual(QE.connected, false, 'queue-full socket must be disconnected');
+
+    // Waiting users cannot start searching (WAITING error), even after the find delay.
+    await sleep(1800);
+    const waitErrP = once(QC, 'error-msg');
+    QC.emit('find', findPayload({ username: 'Quinn', age: 24, gender: 'woman', seeking: 'men', interests: ['movies', 'music'] }));
+    const waitErr = await waitErrP;
+    assert.strictEqual(waitErr.code, 'WAITING', 'waiting user must not be able to search');
+    console.log('✓ admission queue: shared active cap, FIFO wait room across nodes, queue-full rejected + disconnected, waiter cannot search');
+
+    // A leaves -> FIFO head QC (on the OTHER node) is promoted; QD moves up to #1.
+    const qcAdmP = onceWhere(QC, 'admission', (p) => p && p.status === 'admitted', 8000);
+    const qdPosP = onceWhere(QD, 'admission', (p) => p && p.status === 'waiting' && p.position === 1, 10000);
+    A.close();
+    await qcAdmP;
+    await qdPosP;
+    // B leaves -> second waiter QD is promoted.
+    const qdAdmP = onceWhere(QD, 'admission', (p) => p && p.status === 'admitted', 8000);
+    B.close();
+    await qdAdmP;
+    // Promoted waiters can now search and match each other across nodes.
+    const qcMatchP = once(QC, 'matched');
+    const qdMatchP = once(QD, 'matched');
+    QC.emit('find', findPayload({ username: 'Quinn', age: 24, gender: 'woman', seeking: 'men', interests: ['movies', 'music'] }));
+    QD.emit('find', findPayload({ username: 'Quincy', age: 28, gender: 'man', seeking: 'women', interests: ['movies'] }));
+    const [qmC, qmD] = await Promise.all([qcMatchP, qdMatchP]);
+    assert.strictEqual(qmC.partner.username, 'Quincy');
+    assert.deepStrictEqual(qmC.partner.shared, ['movies']);
+    assert.strictEqual(qmD.partner.username, 'Quinn');
+    assert.deepStrictEqual(qmD.partner.shared, ['movies']);
+    console.log('✓ admission queue: FIFO promoted across nodes as active users leave; promoted users search + match');
+    QC.close(); QD.close();
+
+    /* ── 6. reports across nodes ── */
+    // Sequential reporters (one at a time) keep concurrency at 2 active sockets (target +
+    // reporter). 3 UNIQUE reports from 3 different sockets ban + disconnect the target.
+    const T = await connectAdmitted(0);
+    await sleep(1800); // human-scale delay after verification before the target can search
     for (let i = 0; i < 3; i++) {
-      const s = await claim(reporters[i], rNames[i]);
-      assert.strictEqual(s.available, true, `${rNames[i]} should be free`);
-    }
-    for (let i = 0; i < 3; i++) {
-      const R = reporters[i];
+      const R = await connectAdmitted(1);
+      await sleep(1800);
+      const rName = ['RepOne', 'RepTwo', 'RepThree'][i];
+      const cst = await claim(R, rName);
+      assert.strictEqual(cst.available, true, `${rName} should be free`);
+
       const tMatch = once(T, 'matched');
       const rMatch = once(R, 'matched');
       T.emit('find', findPayload({ username: 'Target', age: 30, gender: 'man', seeking: 'women', interests: [] }));
-      R.emit('find', findPayload({ username: rNames[i], age: 26, gender: 'woman', seeking: 'men', interests: [] }));
+      R.emit('find', findPayload({ username: rName, age: 26, gender: 'woman', seeking: 'men', interests: [] }));
       await Promise.all([tMatch, rMatch]);
 
       const ack = once(R, 'report-ack');
-      const tGot = once(T, i < 2 ? 'stranger-left' : 'banned');
+      const tGot = onceWhere(T, i < 2 ? 'stranger-left' : 'banned', (p) => (i < 2 ? true : p && p.until > Date.now()));
       R.emit('report', {});
       await ack;
-      const evt = await tGot;
-      if (i < 2) assert.ok(evt && typeof evt === 'object');
-      else assert.ok(evt.until > Date.now(), 'third report should carry ban expiry');
-      await sleep(900); // allow the per-socket find debounce before the target searches again
+      await tGot;
+      R.close();
     }
     // Redis adapter disconnectSockets(true) must close the target socket on the OTHER node.
     for (let i = 0; i < 20 && T.connected; i++) await sleep(150);

@@ -41,7 +41,7 @@
     <div class="orb"></div>
     <p class="eyebrow">Random text &amp; video chat · No signup · Your data stays on your device</p>
     <h1>Talk to strangers.<br><em>Properly matched.</em></h1>
-    <p class="lede">Tell us who you are and who you want to meet — our matchmaking scores every waiting stranger on gender fit and shared interests, then connects you in an encrypted room.</p>
+    <p class="lede">Tell us who you are and who you want to meet — we only connect you with people whose gender you chose (and who chose yours), then score shared interests to find the best match in an encrypted room.</p>
   </section>
 
   <!-- Profile card: stored only in this browser -->
@@ -67,7 +67,7 @@
             </select>
           </label>
         </div>
-        <label>Interested in
+        <label>Interested in <span class="hint">only matched with who you pick · choose Everyone to be open to all</span>
           <select id="fSeeking">
             <option value="everyone">Everyone</option>
             <option value="men">Men</option>
@@ -123,7 +123,7 @@
 
   <section class="how">
     <div class="how-item"><span class="num">1</span><h4>Set your profile</h4><p>You get a fresh unique ID on every visit. Age, bio, gender &amp; who you're into stay in your browser.</p></div>
-    <div class="how-item"><span class="num">2</span><h4>We score every candidate</h4><p>Bidirectional gender fit + shared-interest overlap + wait fairness. Best match wins.</p></div>
+    <div class="how-item"><span class="num">2</span><h4>We score every candidate</h4><p>Strict mutual gender choice — only people you picked (and who picked you) + shared-interest overlap + wait time. Best match wins.</p></div>
     <div class="how-item"><span class="num">3</span><h4>Chat privately</h4><p>End-to-end encrypted text, peer-to-peer video. Screenshot-protected. Hit <b>Next</b> anytime.</p></div>
   </section>
 
@@ -157,6 +157,11 @@
     <div class="video-pane hidden" id="videoPane">
       <video id="remoteVideo" autoplay playsinline></video>
       <video id="localVideo" autoplay playsinline muted></video>
+      <label class="video-blur-toggle" id="blurToggleWrap" title="Blur your own outgoing camera feed before it leaves your device">
+        <input type="checkbox" id="blurToggle" autocomplete="off">
+        <span class="vt-track" aria-hidden="true"><span class="vt-knob"></span></span>
+        <span class="vt-text">🙈 Blur my face</span>
+      </label>
       <div class="video-overlay" id="videoOverlay">Connecting securely…</div>
     </div>
 
@@ -185,6 +190,41 @@
     </div>
   </div>
 </main>
+
+<!-- ══════════════ WAITING ROOM (admission queue) ══════════════ -->
+<div id="waitGate" class="overlay hidden" role="dialog" aria-modal="true" aria-labelledby="waitTitle">
+  <div class="gate-card wait-card">
+    <div class="gate-logo">Omingle</div>
+    <div class="wait-spinner" id="waitSpinner" aria-hidden="true"></div>
+    <h1 id="waitTitle">You're in the waiting room</h1>
+    <p id="waitText">Omingle is full right now. You'll be let in the moment someone leaves.</p>
+    <div class="wait-stats" id="waitStats">
+      <div class="wait-stat"><b id="waitPos">#1</b><span>Your place in line</span></div>
+      <div class="wait-stat"><b id="waitWaiting">–</b><span>People waiting</span></div>
+      <div class="wait-stat"><b id="waitActive">–</b><span>Active now</span></div>
+    </div>
+    <p class="wait-id">Your ID: <b id="waitId">—</b></p>
+    <div class="gate-btns hidden" id="waitBtns">
+      <button id="btnWaitRetry" class="btn-primary">Try again</button>
+    </div>
+    <p class="gate-fine" id="waitFine">Keep this tab open — you'll be let in automatically when an active user leaves. Closing the tab gives up your place.</p>
+  </div>
+</div>
+
+<!-- ══════════════ BLUR PROMPT (before entering video chat) ══════════════ -->
+<div id="blurGate" class="overlay hidden" role="dialog" aria-modal="true" aria-labelledby="blurTitle">
+  <div class="gate-card blur-card">
+    <div class="blur-ico">🎥</div>
+    <h1 id="blurTitle">Before you enter video chat</h1>
+    <p>Do you want to <b>blur your face</b>? Your outgoing camera feed is blurred on your device before it is sent to the stranger — they see a blurred you. You can switch this on or off anytime during the video chat.</p>
+    <p class="blur-current" id="blurCurrent"></p>
+    <div class="gate-btns blur-btns">
+      <button id="blurYes" class="btn-primary">🙈 Yes, blur my face</button>
+      <button id="blurNo" class="btn-ghost">Show my face</button>
+    </div>
+    <button id="blurCancel" class="link-btn">Cancel</button>
+  </div>
+</div>
 
 <!-- Banned screen -->
 <div id="banGate" class="overlay hidden">
