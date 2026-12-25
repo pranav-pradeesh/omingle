@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Omingle — Random Text &amp; Video Chat for Adults</title>
+<meta name="description" content="Talk to strangers. End-to-end encrypted text & video chat with smart matching. 18+ only.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><circle cx='50' cy='50' r='45' fill='%237c5cff'/></svg>">
+</head>
+<body>
+
+<!-- ══════════════ AGE GATE ══════════════ -->
+<div id="ageGate" class="overlay">
+  <div class="gate-card">
+    <div class="gate-logo">Omingle</div>
+    <h1>Are you 18 or older?</h1>
+    <p>This is an adults-only platform. By entering you confirm you are at least 18 years old and agree to be respectful. Chats are end-to-end encrypted — we never store your messages.</p>
+    <div class="gate-btns">
+      <button id="ageYes" class="btn-primary">Yes, I'm 18+</button>
+      <button id="ageNo" class="btn-ghost">No, take me away</button>
+    </div>
+    <p class="gate-fine">⚠ Screenshot &amp; copy shortcuts are restricted in chats. In video chat you can blur your own face before it leaves your device.</p>
+  </div>
+</div>
+
+<!-- ══════════════ LOBBY ══════════════ -->
+<main id="lobby" class="hidden">
+  <header class="topbar">
+    <div class="brand"><span class="dot"></span>Omingle</div>
+    <div class="top-badges">
+      <span class="badge enc">🔒 E2E Encrypted</span>
+      <span class="badge age">18+</span>
+    </div>
+  </header>
+
+  <section class="hero">
+    <div class="orb"></div>
+    <p class="eyebrow">Random text &amp; video chat · No signup · Your data stays on your device</p>
+    <h1>Talk to strangers.<br><em>Properly matched.</em></h1>
+    <p class="lede">Tell us who you are and who you want to meet — our matchmaking scores every waiting stranger on gender fit and shared interests, then connects you in an encrypted room.</p>
+  </section>
+
+  <!-- Profile card: stored only in this browser -->
+  <section class="setup">
+    <div class="setup-grid">
+      <div class="card">
+        <h3>1 · Your profile <span class="hint">saved on this device only</span></h3>
+        <label>Username
+          <input id="fUsername" type="text" maxlength="24" placeholder="e.g. Luna" autocomplete="off">
+        </label>
+        <div class="row2">
+          <label>Age
+            <input id="fAge" type="number" min="18" max="99" placeholder="18+">
+          </label>
+          <label>I am
+            <select id="fGender">
+              <option value="">Select…</option>
+              <option value="man">Man</option>
+              <option value="woman">Woman</option>
+              <option value="couple">Couple</option>
+              <option value="other">Other</option>
+            </select>
+          </label>
+        </div>
+        <label>Interested in
+          <select id="fSeeking">
+            <option value="everyone">Everyone</option>
+            <option value="men">Men</option>
+            <option value="women">Women</option>
+            <option value="couples">Couples</option>
+            <option value="other">Other</option>
+          </select>
+        </label>
+        <label>Bio <span class="hint">optional · 160 chars</span>
+          <textarea id="fBio" maxlength="160" rows="2" placeholder="A line about you…"></textarea>
+        </label>
+      </div>
+
+      <div class="card">
+        <h3>2 · How you chat</h3>
+        <div class="mode-row" id="modeRow">
+          <button class="mode active" data-mode="text"><span class="m-ico">💬</span>Text</button>
+          <button class="mode" data-mode="video"><span class="m-ico">🎥</span>Video</button>
+          <button class="mode" data-mode="spy"><span class="m-ico">🕵️</span>Spy question</button>
+        </div>
+
+        <div id="spyBox" class="hidden">
+          <label>Your question <span class="hint">two strangers will discuss it — you watch</span>
+            <input id="fQuestion" type="text" maxlength="300" placeholder="e.g. Is a hotdog a sandwich?">
+          </label>
+        </div>
+
+        <label>Interests <span class="hint">press Enter to add · powers matching</span>
+          <input id="fInterest" type="text" maxlength="24" placeholder="music, travel, gym…">
+        </label>
+        <div class="chips" id="chips"></div>
+        <div class="suggestions" id="suggestions"></div>
+
+        <div class="section-row">
+          <button class="sec active" data-sec="moderated">Moderated</button>
+          <button class="sec" data-sec="unmoderated">Unmoderated</button>
+        </div>
+        <p class="sec-note" id="secNote">Moderated: stricter filtering, reports reviewed faster.</p>
+      </div>
+    </div>
+
+    <div class="start-row">
+      <label class="consent"><input type="checkbox" id="fConsent"><span>I confirm I am 18+ and agree to the rules (no harassment, no illegal content, no recording).</span></label>
+      <button id="btnStart" class="btn-primary big">Start searching</button>
+      <p id="lobbyErr" class="err"></p>
+    </div>
+  </section>
+
+  <section class="how">
+    <div class="how-item"><span class="num">1</span><h4>Set your profile</h4><p>Username, age, bio, gender &amp; who you're into — kept in your browser, never on a server.</p></div>
+    <div class="how-item"><span class="num">2</span><h4>We score every candidate</h4><p>Bidirectional gender fit + shared-interest overlap + wait fairness. Best match wins.</p></div>
+    <div class="how-item"><span class="num">3</span><h4>Chat privately</h4><p>End-to-end encrypted text, peer-to-peer video. Screenshot-protected. Hit <b>Next</b> anytime.</p></div>
+  </section>
+
+  <footer class="foot">
+    <p><b>Rules:</b> 18+ only · be respectful · no harassment · no illegal content · 3 reports = instant ban.</p>
+    <p class="dim">Omingle relays only encrypted bytes — even we can't read your chat. Profile data never leaves your device except transiently during matchmaking.</p>
+  </footer>
+</main>
+
+<!-- ══════════════ CHAT ══════════════ -->
+<main id="chat" class="hidden">
+  <header class="chat-top">
+    <button id="btnStop" class="btn-ghost sm">✕ Stop</button>
+    <div class="status-pill" id="statusPill"><span class="pulse"></span><span id="statusText">Searching…</span></div>
+    <div class="partner-info hidden" id="partnerInfo">
+      <b id="pName">Stranger</b><span id="pMeta"></span>
+      <div class="shared" id="pShared"></div>
+    </div>
+    <div class="chat-actions">
+      <button id="btnMic" class="ctl hidden" title="Mute microphone">🎙</button>
+      <button id="btnCam" class="ctl hidden" title="Toggle camera">📷</button>
+      <button id="btnBlur" class="ctl hidden" title="Blur your face on camera">🙈 Blur my face</button>
+      <button id="btnReport" class="btn-ghost sm">⚠ Report</button>
+      <button id="btnNext" class="btn-primary sm">Next »</button>
+    </div>
+  </header>
+
+  <div class="shield-note" id="shieldNote">🛡 Screenshot &amp; copy shortcuts restricted · use “Blur my face” to hide your face from strangers</div>
+
+  <div class="stage" id="stage">
+    <div class="video-pane hidden" id="videoPane">
+      <video id="remoteVideo" autoplay playsinline></video>
+      <video id="localVideo" autoplay playsinline muted></video>
+      <div class="video-overlay" id="videoOverlay">Connecting securely…</div>
+    </div>
+
+    <div class="text-pane">
+      <div class="spy-banner hidden" id="spyBanner"></div>
+      <div class="log" id="log"></div>
+      <div class="typing hidden" id="typing">Stranger is typing…</div>
+      <form class="composer" id="composer">
+        <div class="cipher" id="cipher">🔒 securing…</div>
+        <input id="msgInput" type="text" maxlength="1500" placeholder="Type a message…" autocomplete="off">
+        <button type="submit" class="btn-primary sm">Send</button>
+      </form>
+      <div class="spy-watch hidden" id="spyWatch">👁 You are watching. The strangers cannot see you.</div>
+    </div>
+  </div>
+
+  <!-- Ended / reconnect overlay -->
+  <div class="chat-overlay hidden" id="chatOverlay">
+    <div class="overlay-card">
+      <h3 id="ovTitle">Stranger has disconnected</h3>
+      <p id="ovText"></p>
+      <div class="overlay-btns">
+        <button id="btnAgain" class="btn-primary">Find a new stranger</button>
+        <button id="btnBack" class="btn-ghost">Change preferences</button>
+      </div>
+    </div>
+  </div>
+</main>
+
+<!-- Banned screen -->
+<div id="banGate" class="overlay hidden">
+  <div class="gate-card danger">
+    <h1>🚫 You've been banned</h1>
+    <p>Repeated reports triggered an automatic ban on this device/IP.</p>
+    <p class="countdown" id="banCount"></p>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script src="config.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
