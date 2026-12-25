@@ -59,6 +59,11 @@ async function verifiedConnect() {
   await sleep(1750); // server enforces a human-scale pause before the first search
   return s;
 }
+function claim(sock, username) {
+  const p = once(sock, 'username-status');
+  sock.emit('username-claim', { username });
+  return p;
+}
 
 const pairCtx = (a, b) => `omingle-v1|${[a, b].sort().join('|')}`;
 async function newPair() {
@@ -111,10 +116,40 @@ async function main() {
     assert(/18/.test(err.message), 'expected 18+ error, got: ' + err.message);
     console.log('✓ under-18 profile rejected server-side');
 
-    // 3) matchmaking by gender preference + shared interests
+    // 3) active usernames are unique (case-insensitive) + taken list / suggestions
+    let st = await claim(A, 'Alice');
+    assert.strictEqual(st.available, true, 'Alice should be free');
+    assert.strictEqual(st.claimed, true);
+    st = await claim(B, 'alice');
+    assert.strictEqual(st.available, false, 'case-insensitive duplicate must be rejected');
+    assert.strictEqual(st.reason, 'taken');
+    assert(st.taken.includes('Alice'), `taken list should include Alice, got: ${JSON.stringify(st.taken)}`);
+    assert(st.suggestions.some((s) => s.toLowerCase() === 'alice_2'), `expected suggestion alice_2, got: ${JSON.stringify(st.suggestions)}`);
+    st = await claim(B, st.suggestions[0]);
+    assert.strictEqual(st.available, true, 'suggested username must be claimable');
+    st = await claim(A, 'Alicia');
+    assert.strictEqual(st.available, true, 'switching username should work');
+    st = await claim(B, 'Alice');
+    assert.strictEqual(st.available, true, 'released username must become free');
+    st = await claim(B, 'Bob');
+    assert.strictEqual(st.available, true);
+    console.log('✓ active usernames unique case-insensitively; release + suggestions work');
+
+    // 4) duplicate username rejected on find + matchmaking by gender fit & shared interests
+    const dupStatusP = once(B, 'username-status');
+    const dupErrP = once(B, 'error-msg');
+    A.emit('find', { username: 'Alice', age: 25, bio: 'hi', gender: 'woman', seeking: 'men', interests: ['music', 'movies'], mode: 'text', section: 'moderated' });
+    await sleep(300); // A has reserved Alice and is waiting in the queue
+    B.emit('find', { username: 'alice', age: 28, bio: 'yo', gender: 'man', seeking: 'women', interests: ['movies', 'travel'], mode: 'text', section: 'moderated' });
+    const [dupSt, dupErr] = await Promise.all([dupStatusP, dupErrP]);
+    assert.strictEqual(dupErr.code, 'USERNAME_TAKEN');
+    assert.strictEqual(dupSt.available, false);
+    assert(dupSt.taken.includes('Alice'));
+    assert(dupSt.suggestions.some((s) => s.toLowerCase() === 'alice_2'));
+    console.log('✓ duplicate username rejected server-side on find, with taken names + suggestions');
+
     const matchA = once(A, 'matched');
     const matchB = once(B, 'matched');
-    A.emit('find', { username: 'Alice', age: 25, bio: 'hi', gender: 'woman', seeking: 'men', interests: ['music', 'movies'], mode: 'text', section: 'moderated' });
     B.emit('find', { username: 'Bob', age: 28, bio: 'yo', gender: 'man', seeking: 'women', interests: ['movies', 'travel'], mode: 'text', section: 'moderated' });
     const [mA, mB] = await Promise.all([matchA, matchB]);
     assert.strictEqual(mA.partner.username, 'Bob');
@@ -164,7 +199,35 @@ async function main() {
     await Promise.all([ack, left]);
     console.log('✓ report disconnects reporter and notifies reported user');
 
-    A.close(); B.close();
+    // 6) spy mode: asker with a question gets two discussants (no question needed)
+    const C = await verifiedConnect();
+    const spyA = once(A, 'matched');
+    const spyB = once(B, 'matched');
+    const spyC = once(C, 'matched');
+    A.emit('find', { username: 'Alice', age: 25, bio: 'hi', gender: 'woman', seeking: 'everyone', interests: [], mode: 'spy', section: 'moderated', question: 'Pineapple on pizza?' });
+    await sleep(250);
+    B.emit('find', { username: 'Bob', age: 28, bio: 'yo', gender: 'man', seeking: 'women', interests: [], mode: 'spy', section: 'moderated' });
+    await sleep(250);
+    C.emit('find', { username: 'Carol', age: 26, bio: 'hey', gender: 'woman', seeking: 'men', interests: [], mode: 'spy', section: 'moderated', question: '' });
+    const [sA, sB, sC] = await Promise.all([spyA, spyB, spyC]);
+    assert.strictEqual(sA.mode, 'spy');
+    assert.strictEqual(sA.role, 'spy');
+    assert.strictEqual(sA.question, 'Pineapple on pizza?');
+    assert.deepStrictEqual(new Set(sA.peers.map((p) => p.id)), new Set([B.id, C.id]), 'spy should see both discussants');
+    assert.strictEqual(sB.role, 'discussant');
+    assert.strictEqual(sC.role, 'discussant');
+    assert.strictEqual(sB.question, 'Pineapple on pizza?');
+    assert.strictEqual(sC.question, 'Pineapple on pizza?');
+    assert.deepStrictEqual(new Set(sB.peers.map((p) => p.id)), new Set([A.id, C.id]), 'discussant should see the other discussant + silent spy');
+    assert.deepStrictEqual(new Set(sC.peers.map((p) => p.id)), new Set([A.id, B.id]), 'discussant should see the other discussant + silent spy');
+    let spySpoke = false;
+    B.on('message', () => { spySpoke = true; });
+    A.emit('message', { recipients: { [B.id]: Buffer.alloc(32, 7).toString('base64') } });
+    await sleep(300);
+    assert.strictEqual(spySpoke, false, 'the spy must not be able to send messages');
+    console.log('✓ spy mode: asker (spy) matched with two discussants; spy cannot speak');
+
+    A.close(); B.close(); C.close();
     console.log('\nALL SMOKE TESTS PASSED');
   } finally {
     stop();

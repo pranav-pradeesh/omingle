@@ -7,17 +7,30 @@
  * This server only routes base64 ciphertext: no keys, no logs, nothing to leak.
  * Video/audio is peer-to-peer WebRTC (DTLS-SRTP) and never touches this server.
  *
+ * Horizontal scaling
+ * ------------------
+ * Set REDIS_URL and run any number of identical instances behind a
+ * WebSocket-capable load balancer. Because clients use WebSocket-only
+ * transport, no sticky sessions are required. Socket.IO's Redis adapter
+ * relays events between nodes; users, rooms, matchmaking queues, IP limits,
+ * reports and username reservations live in Redis via atomic Lua scripts.
+ * Without REDIS_URL the server runs in a single-process in-memory mode.
+ *
  * Bot / attack resistance
  * -----------------------
  *  - Proof-of-work handshake: every connection must solve a SHA-256 challenge
  *    before any other event is accepted. Scripted clients are dropped.
  *  - Browser User-Agent gate (empty / known bot UAs rejected pre-connection).
- *  - Per-IP concurrent connection caps + per-IP connection-rate caps (auto-block).
+ *  - Per-IP concurrent connection caps + per-IP connection-rate caps (auto-block),
+ *    tracked atomically in the shared store so they hold across every node.
  *  - Generic per-socket event token bucket; repeat offenders are disconnected.
  *  - Strict payload validation, length caps, message flood guard, find debounce.
  *  - Queue caps, stale-room sweeps, IP bans on repeated reports.
- *  - Strict CSP + security headers, no CORS, no x-powered-by.
+ *  - Unique active usernames: reserved atomically, case-insensitive.
+ *  - Strict CSP + security headers, locked CORS, no x-powered-by.
  */
+'use strict';
+
 const express = require('express');
 const http = require('http');
 const https = require('https');
@@ -25,11 +38,17 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { Server } = require('socket.io');
+const { createStore, queueNameFor, RECENT_PAIR_MS } = require('./lib/store');
 
 const app = express();
 app.disable('x-powered-by');
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
+const REDIS_URL = String(process.env.REDIS_URL || '').trim();
+const REDIS_PREFIX = String(process.env.REDIS_PREFIX || 'omingle:');
+const ADAPTER_KEY = String(process.env.REDIS_PREFIX || 'omingle');
+const NODE_ID = crypto.randomBytes(4).toString('hex');
+
 const useSsl = Boolean(process.env.SSL_KEY && process.env.SSL_CERT);
 const server = useSsl
   ? https.createServer(
@@ -38,11 +57,18 @@ const server = useSsl
     )
   : http.createServer(app);
 
+const store = createStore({ redisUrl: REDIS_URL, prefix: REDIS_PREFIX });
+const IS_REDIS = store.mode === 'redis';
+
 /* ------------------------------ tuning ------------------------------ */
-const POW_DIFFICULTY = Math.min(Math.max(parseInt(process.env.POW_DIFFICULTY ?? '16', 10), 0), 24);
+const POW_DIFFICULTY = Math.min(Math.max(parseInt(process.env.POW_DIFFICULTY ?? '14', 10), 0), 24);
 const MAX_IP_CONNS = 5;            // concurrent sockets per IP
 const IP_NEW_PER_MIN = 12;         // new connections per IP per minute
+const IP_WINDOW_MS = 60_000;
 const IP_BLOCK_MS = 5 * 60 * 1000; // punishment window for flooders
+const CONN_TTL_MS = 120_000;       // active-connection lease (refreshed every heartbeat)
+const HEARTBEAT_MS = 25_000;
+const USER_TTL_MS = 120_000;       // user/room-id/username lease (refreshed while connected)
 const EVT_MAX_5S = 40;             // generic event budget per socket
 const EVT_STRIKES_MAX = 3;
 const HANDSHAKE_MS = 30_000;       // PoW must complete within 30s
@@ -53,17 +79,20 @@ const MAX_INTERESTS = 8;
 const MAX_QUESTION = 300;
 const KEY_B64_MAX = 400;
 const MSG_RATE = { windowMs: 6000, max: 12 };
-const RECENT_PAIR_MS = 3 * 60 * 1000;
 const BAN_MS = 10 * 60 * 1000;
 const REPORTS_TO_BAN = 3;
-const MAX_QUEUE = 5000;
+const MAX_QUEUE = Math.max(1, parseInt(process.env.MAX_QUEUE || (IS_REDIS ? '1000000' : '5000'), 10));
+const MATCH_SAMPLE = Math.min(Math.max(parseInt(process.env.MATCH_SAMPLE || '48', 10), 4), 256);
 const ROOM_MAX_AGE = 2 * 60 * 60 * 1000;
+const USERNAME_MAX = 24;
+const USERNAME_TAKEN_SAMPLE = 12;
 
 const GENDERS = new Set(['man', 'woman', 'couple', 'other']);
 const SEEKINGS = new Set(['everyone', 'men', 'women', 'couples', 'other']);
 const MODES = new Set(['text', 'video', 'spy']);
 const SECTIONS = new Set(['moderated', 'unmoderated']);
 const BOT_UA = /bot|crawl|spider|slurp|curl|wget|python|scrapy|libwww|httpclient|okhttp|axios|postman|node|go-http|java\/|ruby|perl|headless|phantom|selenium|puppeteer|playwright/i;
+const USERNAME_RE = /^[\p{L}\p{M}\p{N}][\p{L}\p{M}\p{N} ._-]*$/u;
 
 /* ------------------------------ security headers ------------------------------ */
 app.use((req, res, next) => {
@@ -93,43 +122,48 @@ app.use((req, res, next) => {
 });
 
 app.use(express.static(path.join(__dirname, 'public')));
-app.get('/healthz', (_req, res) => res.json({ ok: true }));
-
-/* ------------------------------ ban / flood state ------------------------------ */
-const bannedIps = new Map(); // ip -> unbanUntil
-const ipBlocks = new Map();  // ip -> unblockUntil (flood punishment)
-const ipStats = new Map();   // ip -> { conns, recent: [ts] }
+app.get('/healthz', async (_req, res) => {
+  let ok = true;
+  try { ok = await store.ping(); } catch { ok = false; }
+  res.status(ok ? 200 : 503).json({ ok, realtime: store.mode });
+});
 
 /* ------------------------------ transport-level gate ------------------------------ */
 // Frontend runs on a separate host (Vercel). Set ALLOWED_ORIGINS=https://your-app.vercel.app
-// in Render env vars to lock it down; default allows any origin because every
-// connection still passes the proof-of-work gate + rate limits below.
+// in the environment to lock it down; every connection still passes PoW + limits.
 const allowedOrigins = (process.env.ALLOWED_ORIGINS || '*')
   .split(',')
   .map((s) => s.trim())
   .filter(Boolean);
 
 const io = new Server(server, {
+  // WebSocket-only: no HTTP long-polling, so any node can serve any socket
+  // without sticky sessions.
+  transports: ['websocket'],
   maxHttpBufferSize: 64 * 1024,
   cors: { origin: allowedOrigins.includes('*') ? true : allowedOrigins },
   allowRequest: (req, cb) => {
     const ip = req.socket.remoteAddress || 'unknown';
-    const now = Date.now();
-
-    if ((bannedIps.get(ip) || 0) > now) return cb('banned', false);
-    if ((ipBlocks.get(ip) || 0) > now) return cb('blocked', false);
-
     const ua = req.headers['user-agent'] || '';
     if (!ua || ua.length > 400 || BOT_UA.test(ua)) return cb('ua', false);
-
-    const rec = ipStats.get(ip) || { conns: 0, recent: [] };
-    rec.recent = rec.recent.filter((t) => now - t < 60_000);
-    if (rec.conns >= MAX_IP_CONNS || rec.recent.length >= IP_NEW_PER_MIN) {
-      ipBlocks.set(ip, now + IP_BLOCK_MS); // flooders get a cooling-off period
-      ipStats.set(ip, rec);
-      return cb('flood', false);
-    }
-    cb(null, true);
+    const token = crypto.randomBytes(12).toString('hex');
+    store
+      .admitConnection(ip, token, {
+        maxConns: MAX_IP_CONNS,
+        newPerMin: IP_NEW_PER_MIN,
+        windowMs: IP_WINDOW_MS,
+        blockMs: IP_BLOCK_MS,
+        activeTtlMs: CONN_TTL_MS,
+      })
+      .then((res) => {
+        if (!res.allowed) return cb(res.reason || 'blocked', false);
+        req._omConn = { ip, token };
+        cb(null, true);
+      })
+      .catch((err) => {
+        console.error('[admit]', err && err.message ? err.message : err);
+        cb('unavailable', false);
+      });
   },
 });
 
@@ -145,12 +179,81 @@ function leadingZeroBits(buf) {
   return bits;
 }
 
-/* ------------------------------ in-memory state ------------------------------ */
-const users = new Map(); // socket.id -> user
-const rooms = new Map(); // roomId -> room
-const queues = { text: [], video: [], spyAskers: [], spyDiscussants: [] };
-const recentPairs = new Map(); // "idA|idB" -> ts
+/* ------------------------------ usernames ------------------------------ */
+function cleanUsername(raw) {
+  return String(raw ?? '')
+    .normalize('NFKC')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, USERNAME_MAX);
+}
+function normalizeUsername(name) {
+  return name.toLowerCase();
+}
+
+async function suggestionsFor(uid, display) {
+  const stem = display.replace(/[ ._-]+$/g, '').slice(0, USERNAME_MAX - 4) || 'User';
+  const candidates = [];
+  for (let i = 2; i <= 13 && candidates.length < 6; i++) candidates.push(`${stem}_${i}`);
+  const free = await store.usernamesFree(candidates.map(normalizeUsername), uid);
+  return candidates.filter((_, i) => free[i]).slice(0, 3);
+}
+
+/**
+ * Shared by `username-claim` (live lobby availability) and `find` (final check).
+ * When claim=true the username is atomically reserved for this socket; an
+ * invalid/empty name releases whatever this socket previously held.
+ */
+async function usernameResponse(uid, rawName, { claim = true } = {}) {
+  const display = cleanUsername(rawName);
+  if (!display || !USERNAME_RE.test(display)) {
+    if (claim) await store.releaseUsername(uid);
+    const taken = await store.takenUsernames('', USERNAME_TAKEN_SAMPLE, uid);
+    return {
+      username: display,
+      available: false,
+      claimed: false,
+      reason: display ? 'invalid' : 'empty',
+      taken: taken.map((t) => t.name),
+      suggestions: [],
+    };
+  }
+  const norm = normalizeUsername(display);
+  let ok;
+  if (claim) {
+    const res = await store.claimUsername(uid, display, norm, USER_TTL_MS);
+    ok = res.ok;
+  } else {
+    const free = await store.usernamesFree([norm], uid);
+    ok = !!free[0];
+  }
+  const taken = await store.takenUsernames(norm, USERNAME_TAKEN_SAMPLE, uid);
+  const suggestions = ok ? [] : await suggestionsFor(uid, display);
+  return {
+    username: display,
+    available: ok,
+    claimed: claim && ok,
+    reason: ok ? null : 'taken',
+    taken: taken.map((t) => t.name),
+    suggestions,
+  };
+}
+
+/* ------------------------------ local client tracking ------------------------------ */
+const localClients = new Map(); // socket.id -> { socket, ip, token, verified }
 let roomSeq = 0;
+function newRoomId() {
+  return `r${NODE_ID}-${++roomSeq}-${crypto.randomBytes(3).toString('hex')}`;
+}
+
+function publicUser(u) {
+  return {
+    id: u.id, ip: u.ip, username: u.username, age: u.age, bio: u.bio,
+    gender: u.gender, seeking: u.seeking, interests: u.interests,
+    mode: u.mode, section: u.section, question: u.question,
+  };
+}
 
 /* ------------------------------ matchmaking ------------------------------ */
 function acceptsSeeking(seeking, gender) {
@@ -184,8 +287,8 @@ function interestOverlap(a, b) {
 function scoreMatch(a, b, now) {
   const aWants = acceptsSeeking(a.seeking, b.gender);
   const bWants = acceptsSeeking(b.seeking, a.gender);
-  const waitA = (now - a.joinedAt) / 1000;
-  const waitB = (now - b.joinedAt) / 1000;
+  const waitA = Math.max(0, (now - (a.joinedAt || now)) / 1000);
+  const waitB = Math.max(0, (now - (b.joinedAt || now)) / 1000);
 
   let base;
   if (aWants && bWants) base = 3;
@@ -198,178 +301,162 @@ function scoreMatch(a, b, now) {
   return base + 1.5 * overlap + starvation;
 }
 
-function pairKey(idA, idB) {
-  return idA < idB ? `${idA}|${idB}` : `${idB}|${idA}`;
+const otherMembers = (room, senderId) => (room.members || []).filter((m) => m.id !== senderId);
+
+function sharedWith(me, other) {
+  return (me.interests || []).filter((i) => (other.interests || []).includes(i));
 }
 
-function isRecentPair(idA, idB, now) {
-  const t = recentPairs.get(pairKey(idA, idB));
-  return t !== undefined && now - t < RECENT_PAIR_MS;
+function profileOf(u, shared) {
+  return { username: u.username, age: u.age, bio: u.bio, gender: u.gender, shared, section: u.section };
 }
 
-function pruneQueue(pool) {
-  for (let i = pool.length - 1; i >= 0; i--) {
-    const u = pool[i];
-    if (!u.socket.connected || u.roomId || u.bannedUntil > Date.now()) pool.splice(i, 1);
-  }
+function emitPairMatched(self, cand, queueName) {
+  const room = {
+    id: newRoomId(),
+    type: self.mode,
+    section: self.section,
+    members: [
+      { id: self.id, role: 'discussant', label: 'Stranger 1' },
+      { id: cand.id, role: 'discussant', label: 'Stranger 2' },
+    ],
+    createdAt: Date.now(),
+  };
+  return store
+    .claimPair({
+      aId: self.id, bId: cand.id, queueName, room,
+      urTtlMs: USER_TTL_MS, roomTtlMs: ROOM_MAX_AGE,
+    })
+    .then(async (ok) => {
+      if (!ok) return false;
+      try { await store.rememberPair(self.id, cand.id, RECENT_PAIR_MS); } catch {}
+      const initiatorId = (self.joinedAt || 0) <= (cand.joinedAt || 0) ? self.id : cand.id;
+      io.to(self.id).emit('matched', {
+        mode: self.mode, initiator: self.id === initiatorId, role: 'discussant',
+        partner: profileOf(cand.user, sharedWith(self, cand.user)),
+        peers: [{ id: cand.id, label: 'Stranger' }],
+      });
+      io.to(cand.id).emit('matched', {
+        mode: self.mode, initiator: cand.id === initiatorId, role: 'discussant',
+        partner: profileOf(self, sharedWith(cand.user, self)),
+        peers: [{ id: self.id, label: 'Stranger' }],
+      });
+      return true;
+    });
 }
 
-function enqueue(user) {
-  const pool =
-    user.mode === 'text' ? queues.text :
-    user.mode === 'video' ? queues.video :
-    user.question ? queues.spyAskers : queues.spyDiscussants;
-
-  if (pool.length >= MAX_QUEUE) {
-    user.socket.emit('error-msg', { message: 'The servers are busy right now. Try again shortly.' });
-    return;
-  }
-  if (!pool.includes(user)) pool.push(user);
-  user.joinedAt = Date.now(); // fairness clock resets each search
-
-  if (user.mode === 'spy' && user.question) {
-    pruneQueue(queues.spyAskers);
-    pruneQueue(queues.spyDiscussants);
-    while (queues.spyAskers.length && queues.spyDiscussants.length >= 2) {
-      createSpyRoom(queues.spyAskers.shift(), queues.spyDiscussants.shift(), queues.spyDiscussants.shift());
+async function tryStandardMatch(self, queueName) {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    if (!self || !self.id) return;
+    if (await store.getRoomId(self.id)) return; // already matched by another node
+    const cands = await store.sampleQueue(queueName, MATCH_SAMPLE, self.id, RECENT_PAIR_MS);
+    if (!cands.length) return;
+    const now = Date.now();
+    const scored = [];
+    for (const c of cands) {
+      const score = scoreMatch(self, { ...c.user, joinedAt: c.joinedAt }, now);
+      if (score >= 0) scored.push({ ...c, score });
     }
-    return;
-  }
-  tryStandardMatch(user);
-}
-
-function tryStandardMatch(user) {
-  const pool = user.mode === 'text' ? queues.text : queues.video;
-  pruneQueue(pool);
-
-  const now = Date.now();
-  let best = null;
-  let bestScore = -1;
-
-  for (const cand of pool) {
-    if (cand.id === user.id) continue;
-    if (cand.mode !== user.mode || cand.section !== user.section) continue;
-    if (isRecentPair(user.id, cand.id, now)) continue;
-    const s = scoreMatch(user, cand, now);
-    if (s > bestScore) { bestScore = s; best = cand; }
-  }
-  if (!best) return;
-
-  pool.splice(pool.indexOf(user), 1);
-  pool.splice(pool.indexOf(best), 1);
-  createPairRoom(user, best);
-}
-
-/* ------------------------------ rooms ------------------------------ */
-function rememberPair(a, b) {
-  recentPairs.set(pairKey(a.id, b.id), Date.now());
-  if (recentPairs.size > 5000) {
-    const cutoff = Date.now() - RECENT_PAIR_MS;
-    for (const [k, t] of recentPairs) if (t < cutoff) recentPairs.delete(k);
+    if (!scored.length) return;
+    scored.sort((a, b) => b.score - a.score || a.joinedAt - b.joinedAt);
+    for (const cand of scored.slice(0, 4)) {
+      const ok = await emitPairMatched(self, cand, queueName);
+      if (ok) return;
+    }
+    // All sampled candidates were claimed/stopped concurrently: sample again.
   }
 }
 
-function createPairRoom(a, b) {
-  const id = `r${++roomSeq}`;
-  const room = {
-    id,
-    type: a.mode, // 'text' | 'video'
-    section: a.section,
-    members: [
-      { id: a.id, role: 'discussant', label: 'Stranger 1' },
-      { id: b.id, role: 'discussant', label: 'Stranger 2' },
-    ],
-    createdAt: Date.now(),
-  };
-  rooms.set(id, room);
-  a.roomId = id;
-  b.roomId = id;
-  rememberPair(a, b);
-
-  const initiatorId = a.joinedAt <= b.joinedAt ? a.id : b.id; // longer waiter initiates WebRTC
-  const sharedWith = (me, other) => (me.interests || []).filter((i) => (other.interests || []).includes(i));
-
-  const profileOf = (u, shared) => ({
-    username: u.username, age: u.age, bio: u.bio,
-    gender: u.gender, shared, section: u.section,
-  });
-
-  io.to(a.id).emit('matched', {
-    mode: a.mode, initiator: a.id === initiatorId, role: 'discussant',
-    partner: profileOf(b, sharedWith(a, b)),
-    peers: [{ id: b.id, label: 'Stranger' }],
-  });
-  io.to(b.id).emit('matched', {
-    mode: b.mode, initiator: b.id === initiatorId, role: 'discussant',
-    partner: profileOf(a, sharedWith(b, a)),
-    peers: [{ id: a.id, label: 'Stranger' }],
-  });
-}
-
-function createSpyRoom(asker, d1, d2) {
-  const id = `r${++roomSeq}`;
-  const room = {
-    id,
-    type: 'spy',
-    section: asker.section,
-    question: asker.question,
-    members: [
-      { id: asker.id, role: 'spy', label: 'Spy' },
-      { id: d1.id, role: 'discussant', label: 'Stranger 1' },
-      { id: d2.id, role: 'discussant', label: 'Stranger 2' },
-    ],
-    createdAt: Date.now(),
-  };
-  rooms.set(id, room);
-  asker.roomId = id;
-  d1.roomId = id;
-  d2.roomId = id;
-
+function emitSpyMatched(asker, d1, d2, room) {
+  const question = room.question;
   io.to(asker.id).emit('matched', {
-    mode: 'spy', role: 'spy', question: room.question,
+    mode: 'spy', role: 'spy', question,
     peers: [
       { id: d1.id, label: 'Stranger 1' },
       { id: d2.id, label: 'Stranger 2' },
     ],
   });
-  for (const [self, other] of [[d1, d2], [d2, d1]]) {
-    io.to(self.id).emit('matched', {
-      mode: 'spy', role: 'discussant', question: room.question,
-      partner: { gender: null, shared: [] },
-      peers: [
-        { id: other.id, label: other === d1 ? 'Stranger 2' : 'Stranger 1' },
-        { id: asker.id, label: 'Someone is watching' },
-      ],
-    });
+  io.to(d1.id).emit('matched', {
+    mode: 'spy', role: 'discussant', question, partner: { gender: null, shared: [] },
+    peers: [
+      { id: d2.id, label: 'Stranger 2' },
+      { id: asker.id, label: 'Someone is watching' },
+    ],
+  });
+  io.to(d2.id).emit('matched', {
+    mode: 'spy', role: 'discussant', question, partner: { gender: null, shared: [] },
+    peers: [
+      { id: d1.id, label: 'Stranger 1' },
+      { id: asker.id, label: 'Someone is watching' },
+    ],
+  });
+}
+
+async function runSpyMatch(section, _triggerId) {
+  const sec = section === 'unmoderated' ? 'unmoderated' : 'moderated';
+  const askerQueue = `spyA:${sec}`;
+  const discussQueue = `spyD:${sec}`;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const [askers, ds] = await Promise.all([
+      store.sampleQueue(askerQueue, MATCH_SAMPLE, null, RECENT_PAIR_MS),
+      store.sampleQueue(discussQueue, MATCH_SAMPLE, null, RECENT_PAIR_MS),
+    ]);
+    if (!askers.length || ds.length < 2) return;
+    askers.sort((a, b) => a.joinedAt - b.joinedAt); // FIFO fairness: oldest asker first
+    ds.sort((a, b) => a.joinedAt - b.joinedAt);     // oldest two discussants
+    const d1 = ds[0];
+    const d2 = ds[1];
+    let anyClaim = false;
+    for (const asker of askers.slice(0, 4)) {
+      if (!asker.user.question) continue;
+      const room = {
+        id: newRoomId(),
+        type: 'spy',
+        section: sec,
+        question: asker.user.question,
+        members: [
+          { id: asker.id, role: 'spy', label: 'Spy' },
+          { id: d1.id, role: 'discussant', label: 'Stranger 1' },
+          { id: d2.id, role: 'discussant', label: 'Stranger 2' },
+        ],
+        createdAt: Date.now(),
+      };
+      const ok = await store.claimSpy({
+        askerId: asker.id, d1Id: d1.id, d2Id: d2.id,
+        askerQueue, discussQueue, room,
+        urTtlMs: USER_TTL_MS, roomTtlMs: ROOM_MAX_AGE,
+      });
+      if (ok) {
+        emitSpyMatched(asker, d1, d2, room);
+        return;
+      }
+      anyClaim = true;
+    }
+    if (!anyClaim) return;
+    // A candidate was taken concurrently: re-sample and retry.
   }
 }
 
-function closeRoom(room) {
-  if (!room) return;
-  for (const m of room.members) {
-    const u = users.get(m.id);
-    if (u) u.roomId = null;
+async function triggerMatch(userLike) {
+  if (!userLike || !userLike.id) return;
+  try {
+    if (userLike.mode === 'spy') await runSpyMatch(userLike.section, userLike.id);
+    else await tryStandardMatch(userLike, queueNameFor(userLike));
+  } catch (e) {
+    console.error('[match]', e && e.message ? e.message : e);
   }
-  rooms.delete(room.id);
 }
-
-const otherMembers = (room, senderId) => room.members.filter((m) => m.id !== senderId);
 
 /* ------------------------------ connection handling ------------------------------ */
 io.on('connection', (socket) => {
-  const ip = socket.handshake.address || 'unknown';
-
-  // Track concurrency per IP (allowRequest already checked the cap).
-  const rec = ipStats.get(ip) || { conns: 0, recent: [] };
-  rec.conns += 1;
-  rec.recent.push(Date.now());
-  ipStats.set(ip, rec);
+  const conn = (socket.request && socket.request._omConn) || null;
+  if (!conn) { socket.disconnect(true); return; }
+  const { ip, token } = conn;
 
   const user = {
     id: socket.id,
-    socket,
     ip,
-    username: 'Stranger',
+    username: '',
     age: 18,
     bio: '',
     gender: null,
@@ -378,23 +465,30 @@ io.on('connection', (socket) => {
     mode: null,
     section: 'moderated',
     question: null,
-    roomId: null,
     joinedAt: 0,
-    reports: new Set(),
     msgTimes: [],
-    keyCount: 0,
     findAt: 0,
-    bannedUntil: 0,
   };
-  users.set(socket.id, user);
+  const localEntry = { socket, ip, token, verified: false };
+  localClients.set(socket.id, localEntry);
 
   /* ---- proof-of-work handshake ---- */
   const nonce = crypto.randomBytes(16).toString('hex');
   let verified = false;
   let verifiedAt = 0;
   let helloFails = 0;
+  let handshakeTimer = null;
+
+  /* ---- serialize state-changing events for this socket ---- */
+  let chain = Promise.resolve();
+  const serial = (fn) => (...args) => {
+    chain = chain
+      .then(() => fn(...args))
+      .catch((err) => console.error('[handler]', err && err.message ? err.message : err));
+  };
+
   socket.emit('challenge', { nonce, difficulty: POW_DIFFICULTY });
-  const handshakeTimer = setTimeout(() => socket.disconnect(true), HANDSHAKE_MS);
+  handshakeTimer = setTimeout(() => socket.disconnect(true), HANDSHAKE_MS);
 
   /* ---- generic event throttle + verification gate ---- */
   let evts = [];
@@ -413,7 +507,7 @@ io.on('connection', (socket) => {
     next();
   });
 
-  socket.on('hello', (raw = {}) => {
+  socket.on('hello', serial(async (raw = {}) => {
     if (verified) return;
     if (++helloFails > HELLO_FAILS_MAX) { socket.disconnect(true); return; }
 
@@ -426,33 +520,28 @@ io.on('connection', (socket) => {
 
     verified = true;
     verifiedAt = Date.now();
+    localEntry.verified = true;
     clearTimeout(handshakeTimer);
     helloFails = 0;
+    try {
+      await store.saveUser(publicUser(user), USER_TTL_MS);
+    } catch (e) {
+      console.error('[hello:save]', e && e.message ? e.message : e);
+      socket.disconnect(true);
+      return;
+    }
     socket.emit('hello-ok', {});
-  });
+  }));
 
-  /* ---- room helpers ---- */
-  const removeFromQueues = () => {
-    for (const pool of Object.values(queues)) {
-      const i = pool.indexOf(user);
-      if (i !== -1) pool.splice(i, 1);
-    }
-  };
-
-  const leaveRoomWith = ({ event, payload, requeueRoles = [] }) => {
-    const room = user.roomId ? rooms.get(user.roomId) : null;
-    if (!room) return;
-    const others = otherMembers(room, user.id);
-    closeRoom(room);
-    for (const o of others) {
-      if (event) io.to(o.id).emit(event, payload);
-      const ou = users.get(o.id);
-      if (ou && requeueRoles.includes(o.role)) enqueue(ou);
-    }
-  };
+  /* ---- live username availability + reservation (lobby) ---- */
+  socket.on('username-claim', serial(async (raw = {}) => {
+    if (!verified) return;
+    const payload = await usernameResponse(user.id, raw.username, { claim: true });
+    socket.emit('username-status', payload);
+  }));
 
   /* ---- events ---- */
-  socket.on('find', (raw = {}) => {
+  socket.on('find', serial(async (raw = {}) => {
     if (!verified || Date.now() - verifiedAt < FIND_MIN_MS) return; // no instant bot searches
     if (Date.now() - user.findAt < 800) return;                     // debounce
 
@@ -465,9 +554,15 @@ io.on('connection', (socket) => {
       return;
     }
 
-    // Profile lives only on the user's device; the server keeps it in RAM for
-    // this session and never persists it. Age is re-checked here — no under-18s.
-    const username = String(raw.username || '').trim().slice(0, 24) || 'Stranger';
+    const username = cleanUsername(raw.username);
+    if (!username || !USERNAME_RE.test(username)) {
+      socket.emit('error-msg', { message: 'Choose a username (1–24 characters: letters, numbers, spaces, . _ -).' });
+      return;
+    }
+
+    // Profile lives only on the user's device; the server keeps it transiently in
+    // the shared store for this session and never persists it. Age is re-checked
+    // here — no under-18s.
     const age = parseInt(raw.age, 10);
     if (!Number.isInteger(age) || age < 18 || age > 120) {
       socket.emit('error-msg', { message: 'You must be 18 or older to use Omingle.' });
@@ -483,33 +578,74 @@ io.on('connection', (socket) => {
 
     let question = null;
     if (mode === 'spy') {
-      question = String(raw.question || '').trim().slice(0, MAX_QUESTION);
-      if (question.length < 5) {
-        socket.emit('error-msg', { message: 'Spy mode needs a question (5+ characters).' });
-        return;
+      const q = String(raw.question || '').replace(/[<>]/g, '').trim().slice(0, MAX_QUESTION);
+      if (q) {
+        if (q.length < 5) {
+          socket.emit('error-msg', { message: 'Spy question needs at least 5 characters (or leave it empty to join as a discussant).' });
+          return;
+        }
+        question = q;
       }
     }
 
-    if (user.roomId) leaveRoomWith({ event: null, payload: null }); // never double-book
+    // Reserve the username atomically first: duplicates are impossible across nodes.
+    const norm = normalizeUsername(username);
+    let claimed;
+    try {
+      claimed = await store.claimUsername(user.id, username, norm, USER_TTL_MS);
+    } catch (e) {
+      console.error('[find:username]', e && e.message ? e.message : e);
+      socket.emit('error-msg', { message: 'Service temporarily busy. Try again.' });
+      return;
+    }
+    if (!claimed.ok) {
+      const status = await usernameResponse(user.id, username, { claim: false });
+      socket.emit('username-status', status);
+      const sug = status.suggestions.length ? ` Try ${status.suggestions.join(' or ')}.` : '';
+      socket.emit('error-msg', { message: `Username "${username}" is already taken.${sug}`, code: 'USERNAME_TAKEN' });
+      return;
+    }
 
+    user.findAt = Date.now();
     Object.assign(user, { username, age, bio, gender, seeking, interests, mode, section, question });
-    enqueue(user);
-  });
 
-  socket.on('cancel-find', () => { if (verified) removeFromQueues(); });
+    // Never double-book: leave any current room / cancel any queued search.
+    const left = await store.leaveRoom(user.id);
+    if (left.closed && left.room) {
+      for (const o of otherMembers(left.room, user.id)) io.to(o.id).emit('stranger-left', {});
+    }
+
+    await store.saveUser(publicUser(user), USER_TTL_MS);
+    const res = await store.enqueue(user.id, queueNameFor(user), Date.now(), { maxQueue: MAX_QUEUE, ttlMs: USER_TTL_MS });
+    if (!res.ok) {
+      if (res.reason === 'full') {
+        socket.emit('error-msg', { message: 'The servers are busy right now. Try again shortly.' });
+      }
+      return;
+    }
+    user.joinedAt = res.joinedAt;
+    await triggerMatch(user);
+  }));
+
+  socket.on('cancel-find', serial(async () => {
+    if (!verified) return;
+    await store.cancelSearch(user.id);
+  }));
 
   // Relay an ECDH public key to room peers. Private keys never leave the client.
-  socket.on('enc-key', (raw = {}) => {
+  socket.on('enc-key', serial(async (raw = {}) => {
+    if (!verified) return;
     const key = String(raw.key || '');
     if (!key || key.length > KEY_B64_MAX || !/^[A-Za-z0-9+/=]+$/.test(key)) return;
-    const room = user.roomId ? rooms.get(user.roomId) : null;
-    if (!room || user.keyCount >= 8) return;
-    user.keyCount++;
+    const roomId = await store.getRoomId(user.id);
+    const room = roomId ? await store.getRoom(roomId) : null;
+    if (!room) return;
     for (const o of otherMembers(room, user.id)) io.to(o.id).emit('enc-key', { from: user.id, key });
-  });
+  }));
 
   // Relay ENCRYPTED payloads only — ciphertext in, ciphertext out, nothing logged.
-  socket.on('message', (raw = {}) => {
+  socket.on('message', serial(async (raw = {}) => {
+    if (!verified) return;
     const now = Date.now();
     user.msgTimes = user.msgTimes.filter((t) => now - t < MSG_RATE.windowMs);
     if (user.msgTimes.length >= MSG_RATE.max) {
@@ -518,7 +654,8 @@ io.on('connection', (socket) => {
     }
     user.msgTimes.push(now);
 
-    const room = user.roomId ? rooms.get(user.roomId) : null;
+    const roomId = await store.getRoomId(user.id);
+    const room = roomId ? await store.getRoom(roomId) : null;
     if (!room) return;
     const sender = room.members.find((m) => m.id === user.id);
     if (!sender || sender.role === 'spy') return; // the spy watches, never speaks
@@ -533,117 +670,229 @@ io.on('connection', (socket) => {
       if (!payload || payload.length > 8000) continue;
       io.to(targetId).emit('message', { from: user.id, fromLabel: sender.label, data: payload });
     }
-  });
+  }));
 
-  socket.on('typing', (raw = {}) => {
-    const room = user.roomId ? rooms.get(user.roomId) : null;
+  socket.on('typing', serial(async (raw = {}) => {
+    if (!verified) return;
+    const roomId = await store.getRoomId(user.id);
+    const room = roomId ? await store.getRoom(roomId) : null;
     if (!room) return;
     const sender = room.members.find((m) => m.id === user.id);
     if (!sender || sender.role === 'spy') return;
     for (const o of otherMembers(room, user.id)) {
       io.to(o.id).emit('typing', { typing: !!raw.typing, fromLabel: sender.label });
     }
-  });
+  }));
 
-  // Next: both sides go straight back into the queue (with a rematch cooldown).
-  socket.on('next', () => {
-    const room = user.roomId ? rooms.get(user.roomId) : null;
-    if (!room) return;
-    const members = room.members.map((m) => users.get(m.id)).filter(Boolean);
-    closeRoom(room);
-    for (const m of members) {
-      io.to(m.id).emit('searching');
-      enqueue(m);
+  // Next: atomically close the room and put every member straight back in queues.
+  socket.on('next', serial(async () => {
+    if (!verified) return;
+    const roomId = await store.getRoomId(user.id);
+    if (!roomId) return;
+    const room = await store.getRoom(roomId);
+    const now = Date.now();
+    if (!room) {
+      // Stale room-id (e.g. room expired): clear it and re-queue self.
+      await store.leaveRoom(user.id);
+      await store.saveUser(publicUser(user), USER_TTL_MS);
+      const res = await store.enqueue(user.id, queueNameFor(user), now, { maxQueue: MAX_QUEUE, ttlMs: USER_TTL_MS });
+      if (!res.ok) {
+        if (res.reason === 'full') socket.emit('error-msg', { message: 'The servers are busy right now. Try again shortly.' });
+        return;
+      }
+      user.joinedAt = res.joinedAt;
+      socket.emit('searching');
+      await triggerMatch(user);
+      return;
     }
-  });
 
-  // Stop: clicker returns to the ready screen, partner is told the stranger left.
-  socket.on('stop', () => {
-    leaveRoomWith({ event: 'stranger-left', payload: {} });
+    const memberIds = room.members.map((m) => m.id);
+    const memberUsers = await store.getUsers(memberIds);
+    const targets = [];
+    memberUsers.forEach((u, i) => {
+      if (u) targets.push({ id: memberIds[i], queueName: queueNameFor(u) });
+    });
+
+    const result = await store.nextRoom(user.id, targets, now);
+    if (result.status === 'missing') {
+      let res;
+      try {
+        await store.saveUser(publicUser(user), USER_TTL_MS);
+        res = await store.enqueue(user.id, queueNameFor(user), now, { maxQueue: MAX_QUEUE, ttlMs: USER_TTL_MS });
+      } catch (e) {
+        console.error('[next:missing]', e && e.message ? e.message : e);
+        return;
+      }
+      if (!res || !res.ok) {
+        if (res && res.reason === 'full') socket.emit('error-msg', { message: 'The servers are busy right now. Try again shortly.' });
+        return;
+      }
+      user.joinedAt = res.joinedAt;
+      socket.emit('searching');
+      await triggerMatch(user);
+      return;
+    }
+    if (result.status !== 'ok' || !result.room) return;
+
+    for (const m of room.members) io.to(m.id).emit('searching');
+    for (let i = 0; i < memberIds.length; i++) {
+      const u = memberUsers[i];
+      if (!u) continue;
+      await triggerMatch({ ...u, id: memberIds[i], joinedAt: now });
+    }
+  }));
+
+  // Stop: close room, notify others, cancel any queue entry, return to lobby.
+  socket.on('stop', serial(async () => {
+    if (!verified) return;
+    const left = await store.leaveRoom(user.id);
+    if (left.closed && left.room) {
+      for (const o of otherMembers(left.room, user.id)) io.to(o.id).emit('stranger-left', {});
+    }
     socket.emit('stopped');
-  });
+  }));
 
-  socket.on('report', (raw = {}) => {
-    const room = user.roomId ? rooms.get(user.roomId) : null;
-    if (!room) return;
+  socket.on('report', serial(async (raw = {}) => {
+    if (!verified) return;
+    const left = await store.leaveRoom(user.id);
+    const room = left.room;
+    if (!left.closed || !room) return;
 
     let targetId = null;
     if (room.type === 'spy') {
       const label = String(raw.label || '');
       const m = room.members.find((x) => x.role === 'discussant' && x.label === label);
-      targetId = m && m.id;
+      targetId = m ? m.id : null;
     } else {
       const other = otherMembers(room, user.id)[0];
-      targetId = other && other.id;
+      targetId = other ? other.id : null;
     }
-    const target = targetId && users.get(targetId);
-    if (!target || target.id === user.id) return;
-
-    target.reports.add(user.id);
-    closeRoom(room);
     socket.emit('report-ack', {});
 
-    if (target.reports.size >= REPORTS_TO_BAN) {
-      bannedIps.set(target.ip, Date.now() + BAN_MS);
-      target.bannedUntil = Date.now() + BAN_MS;
-      target.socket.emit('banned', { until: Date.now() + BAN_MS });
-      setTimeout(() => target.socket.disconnect(true), 400);
-    } else {
-      target.socket.emit('stranger-left', {});
+    // Other bystanders in a spy room are told the room ended.
+    for (const m of room.members) {
+      if (m.id !== user.id && m.id !== targetId) io.to(m.id).emit('stranger-left', {});
     }
-  });
+    if (!targetId || targetId === user.id) return;
 
-  socket.on('webrtc', (raw = {}) => {
-    const room = user.roomId ? rooms.get(user.roomId) : null;
+    let target = null;
+    try { target = await store.getUser(targetId); } catch {}
+    if (!target) return;
+
+    let count = 1;
+    try { count = await store.addReport(targetId, user.id, BAN_MS); } catch {}
+    if (count >= REPORTS_TO_BAN) {
+      const until = Date.now() + BAN_MS;
+      try { await store.banIp(target.ip, BAN_MS); } catch {}
+      io.to(targetId).emit('banned', { until });
+      try { io.in(targetId).disconnectSockets(true); } catch (e) {
+        console.error('[report:kick]', e && e.message ? e.message : e);
+      }
+    } else {
+      io.to(targetId).emit('stranger-left', {});
+    }
+  }));
+
+  socket.on('webrtc', serial(async (raw = {}) => {
+    if (!verified) return;
+    const roomId = await store.getRoomId(user.id);
+    const room = roomId ? await store.getRoom(roomId) : null;
     if (!room || room.type !== 'video') return;
     const data = raw.data;
     if (!data || typeof data !== 'object') return;
     for (const o of otherMembers(room, user.id)) io.to(o.id).emit('webrtc', { from: user.id, data });
-  });
+  }));
 
-  socket.on('disconnect', () => {
-    removeFromQueues();
-    const room = user.roomId ? rooms.get(user.roomId) : null;
-    if (room) {
-      const others = otherMembers(room, user.id);
-      closeRoom(room);
-      for (const o of others) io.to(o.id).emit('stranger-left', {});
+  socket.on('disconnect', serial(async () => {
+    clearTimeout(handshakeTimer);
+    localClients.delete(socket.id);
+    try {
+      const res = await store.disconnectUser(user.id);
+      if (res.room) {
+        for (const o of otherMembers(res.room, user.id)) io.to(o.id).emit('stranger-left', {});
+      }
+    } catch (e) {
+      console.error('[disconnect]', e && e.message ? e.message : e);
     }
-    users.delete(socket.id);
-    const r = ipStats.get(ip);
-    if (r) {
-      r.conns = Math.max(0, r.conns - 1);
-      if (r.conns === 0 && r.recent.length === 0) ipStats.delete(ip);
-    }
-  });
+    try { await store.releaseConnection(ip, token); } catch {}
+  }));
 });
 
-/* ------------------------------ housekeeping sweep ------------------------------ */
-setInterval(() => {
-  const now = Date.now();
-
-  for (const [id, u] of users) {
-    if (u.socket.connected) continue;
-    for (const pool of Object.values(queues)) {
-      const i = pool.indexOf(u);
-      if (i !== -1) pool.splice(i, 1);
+/* ------------------------------ heartbeat + housekeeping ------------------------------ */
+let heartbeatBusy = false;
+const heartbeatTimer = setInterval(async () => {
+  if (heartbeatBusy) return;
+  heartbeatBusy = true;
+  try {
+    const ids = [];
+    const conns = [];
+    for (const [id, c] of localClients) {
+      conns.push({ ip: c.ip, token: c.token });
+      if (c.verified) ids.push(id);
     }
-    users.delete(id);
+    await Promise.allSettled([
+      ids.length ? store.heartbeat(ids, USER_TTL_MS) : Promise.resolve(),
+      conns.length ? store.touchConnections(conns, CONN_TTL_MS) : Promise.resolve(),
+    ]);
+  } catch (e) {
+    console.error('[heartbeat]', e && e.message ? e.message : e);
+  } finally {
+    heartbeatBusy = false;
   }
+}, HEARTBEAT_MS);
+heartbeatTimer.unref();
 
-  for (const room of [...rooms.values()]) {
-    if (now - room.createdAt > ROOM_MAX_AGE) {
-      closeRoom(room);
+let sweepBusy = false;
+const sweepTimer = setInterval(async () => {
+  if (sweepBusy) return;
+  sweepBusy = true;
+  try {
+    const expired = await store.sweepRooms(ROOM_MAX_AGE);
+    for (const room of expired) {
       for (const m of room.members) io.to(m.id).emit('stranger-left', {});
     }
+  } catch (e) {
+    console.error('[sweep]', e && e.message ? e.message : e);
+  } finally {
+    sweepBusy = false;
   }
+}, 60_000);
+sweepTimer.unref();
 
-  for (const [k, t] of bannedIps) if (t < now) bannedIps.delete(k);
-  for (const [k, t] of ipBlocks) if (t < now) ipBlocks.delete(k);
-  for (const [k, v] of ipStats) if (v.conns === 0 && v.recent.every((t) => now - t > 60_000)) ipStats.delete(k);
-  for (const [k, t] of recentPairs) if (now - t > RECENT_PAIR_MS) recentPairs.delete(k);
-}, 60_000).unref();
+/* ------------------------------ startup / shutdown ------------------------------ */
+let stopping = false;
+async function shutdown() {
+  if (stopping) return;
+  stopping = true;
+  clearInterval(heartbeatTimer);
+  clearInterval(sweepTimer);
+  try { io.close(); } catch {}
+  try { server.close(); } catch {}
+  try { await store.close(); } catch {}
+  process.exit(0);
+}
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);
 
-server.listen(PORT, () => {
-  console.log(`Omingle running on http://localhost:${PORT} ${useSsl ? '(TLS)' : ''} · PoW difficulty ${POW_DIFFICULTY}`);
+async function main() {
+  // Memory mode has nothing to connect; Redis mode opens pub/sub + command clients.
+  await store.init();
+  if (store.mode === 'redis') {
+    const { createAdapter } = require('@socket.io/redis-adapter');
+    io.adapter(createAdapter(store.pub, store.sub, { key: ADAPTER_KEY }));
+  } else {
+    // In-memory mode: make sure no stale REDIS_URL leaked into the adapter path.
+    io.adapter(require('socket.io-adapter').Adapter);
+  }
+  server.listen(PORT, () => {
+    console.log(
+      `Omingle running on http://localhost:${PORT}${useSsl ? ' (TLS)' : ''} · ` +
+      `PoW ${POW_DIFFICULTY} · ${store.mode} mode${IS_REDIS ? ` (${NODE_ID})` : ''}`
+    );
+  });
+}
+
+main().catch((err) => {
+  console.error('Omingle failed to start:', err && err.message ? err.message : err);
+  process.exit(1);
 });

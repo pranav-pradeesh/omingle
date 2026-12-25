@@ -14,9 +14,10 @@ const G_LABEL = { man:'Man', woman:'Woman', couple:'Couple', other:'Other' };
 /* ───────── state ───────── */
 const S = {
   socket: null, phase: 'gate',         // gate | lobby | searching | chat | ended
-  profile: null, mode: 'text', section: 'moderated', question: '',
+  profile: null, mode: 'text', section: 'moderated', question: '', spyRole: 'ask',
   interests: [], role: null, peers: [], initiator: false,
   verifiedAt: 0, lastFindAt: 0, wantFind: false, findTimer: null,
+  unameStatus: null, userId: '', idRetries: 0,
   rawStream: null, rawVideoTrack: null, pc: null, icePending: [], pendingSignals: [],
   camOn: true, micOn: true, blurPref: false, blurRunning: false, blurRAF: 0, blurTrack: null,
   typingSent: false, typingTimer: 0, typingHideTimer: 0,
@@ -349,32 +350,34 @@ function loadProfile() {
   const p = store.get('omingle.profile.v1');
   S.profile = p && typeof p === 'object' ? p : null;
   if (S.profile) {
+    S.profile.username = S.userId;
     S.mode = ['text', 'video', 'spy'].includes(S.profile.mode) ? S.profile.mode : 'text';
     S.section = S.profile.section === 'unmoderated' ? 'unmoderated' : 'moderated';
     S.interests = Array.isArray(S.profile.interests) ? S.profile.interests.slice(0, 8) : [];
     S.blurPref = !!S.profile.blurFace;
     S.question = S.profile.question || '';
+    S.spyRole = S.profile.spyRole === 'discuss' ? 'discuss' : 'ask';
   }
   fillFormFromProfile();
 }
 function fillFormFromProfile() {
   const p = S.profile || {};
-  $('fUsername').value = p.username || '';
+  $('fUsername').value = S.userId;
   $('fAge').value = p.age || '';
   $('fBio').value = p.bio || '';
   $('fGender').value = ['man', 'woman', 'couple', 'other'].includes(p.gender) ? p.gender : '';
   $('fSeeking').value = ['everyone', 'men', 'women', 'couples', 'other'].includes(p.seeking) ? p.seeking : 'everyone';
   $('fQuestion').value = S.question || '';
   renderChips();
-  syncModeButtons(); syncSection(); syncBlurButton();
+  syncModeButtons(); syncSection(); syncBlurButton(); syncSpyRole();
   $('spyBox').classList.toggle('hidden', S.mode !== 'spy');
 }
 function saveProfile() {
   const p = S.profile || {};
   store.set('omingle.profile.v1', {
-    username: (p.username || '').trim().slice(0, 24) || 'Stranger',
+    username: S.userId,
     age: p.age, bio: p.bio || '', gender: p.gender || '', seeking: p.seeking || 'everyone',
-    interests: S.interests, mode: S.mode, section: S.section, question: S.question, blurFace: S.blurPref
+    interests: S.interests, mode: S.mode, section: S.section, question: S.question, spyRole: S.spyRole, blurFace: S.blurPref
   });
 }
 function renderChips() {
@@ -410,6 +413,64 @@ function syncSection() {
   $('secNote').textContent = S.section === 'unmoderated'
     ? 'Unmoderated: fewer filters. Rules still apply — 3 reports = instant ban.'
     : 'Moderated: stricter filtering, reports reviewed faster.';
+}
+function syncSpyRole() {
+  const ask = S.spyRole !== 'discuss';
+  document.querySelectorAll('#spyRoleRow .spy-role').forEach((b) => {
+    b.classList.toggle('active', (b.dataset.spyrole === 'discuss') !== ask);
+  });
+  $('spyQuestionLabel').classList.toggle('hidden', !ask);
+  $('spyRoleNote').textContent = ask
+    ? 'You write the question; two strangers discuss it while you silently watch.'
+    : 'No question needed — you join another stranger, and the silent spy’s question is revealed when matched.';
+}
+
+/* ═══════════════ auto-assigned unique ID (per visit, server-reserved) ═══════════════ */
+// 32-char unambiguous alphabet; 8 random chars = 40 bits. Collisions are resolved by
+// atomically re-claiming a fresh ID if the server ever reports this one as taken.
+const ID_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+function newUserId() {
+  const bytes = crypto.getRandomValues(new Uint8Array(8));
+  let a = '', b = '';
+  for (let i = 0; i < 8; i++) {
+    const ch = ID_ALPHABET[bytes[i] & 31];
+    if (i < 4) a += ch; else b += ch;
+  }
+  return `Guest-${a}-${b}`;
+}
+function assignNewUserId() {
+  S.userId = newUserId();
+  S.unameStatus = null;
+  if (S.profile) S.profile.username = S.userId;
+  const f = $('fUsername');
+  if (f) f.value = S.userId;
+}
+function renderUsernameStatus(st) {
+  const el = $('unameStatus');
+  if (!el) return;
+  el.className = 'uname-status';
+  if (!st) { el.textContent = 'Getting your ID…'; return; }
+  if (st.available) {
+    el.classList.add('ok');
+    el.textContent = '✓ Your ID is active and unique for this visit';
+  } else if (st.reason === 'taken') {
+    el.classList.add('warn');
+    el.textContent = 'Assigning a fresh ID…';
+  } else {
+    el.classList.add('warn');
+    el.textContent = 'Assigning your ID…';
+  }
+}
+function emitUsernameClaim() {
+  const sock = S.socket;
+  if (!sock || !sock.connected || !S.verifiedAt) return;
+  sock.emit('username-claim', { username: S.userId });
+}
+function cycleUserId() {
+  S.idRetries = (S.idRetries || 0) + 1;
+  assignNewUserId();
+  renderUsernameStatus({ available: false, reason: 'taken' });
+  if (S.idRetries <= 8) emitUsernameClaim();
 }
 
 /* ═══════════════ views ═══════════════ */
@@ -467,6 +528,7 @@ function closeEnded() { $('chatOverlay').classList.add('hidden'); }
 
 function enterSearch() {
   S.phase = 'searching';
+  S.role = null;
   showView('chat'); closeEnded(); clearLog(); hideTyping(); resetPartner();
   Sec.reset(S.socket ? S.socket.id : '', []);
   updateCipher();
@@ -497,7 +559,7 @@ function onMatched(m) {
   $('btnMic').classList.toggle('hidden', !isVideo);
   $('btnCam').classList.toggle('hidden', !isVideo);
   $('btnBlur').classList.toggle('hidden', !isVideo);
-  $('btnReport').classList.toggle('hidden', S.role === 'spy');
+  $('btnReport').classList.remove('hidden');
 
   // partner card
   if (m.partner && m.partner.username) fillPartner(m.partner); else resetPartner();
@@ -576,9 +638,9 @@ function scheduleFind() {
     S.lastFindAt = Date.now();
     const p = S.profile;
     sock.emit('find', {
-      username: p.username, age: p.age, bio: p.bio, gender: p.gender, seeking: p.seeking,
+      username: S.userId, age: p.age, bio: p.bio, gender: p.gender, seeking: p.seeking,
       interests: p.interests || S.interests, mode: S.mode, section: S.section,
-      question: S.mode === 'spy' ? S.question : undefined
+      question: S.mode === 'spy' && S.spyRole !== 'discuss' ? S.question : undefined
     });
   }, wait);
 }
@@ -620,11 +682,20 @@ function bindSocket(sock) {
 
   sock.on('hello-ok', () => {
     S.verifiedAt = Date.now();
+    emitUsernameClaim();
     if (S.phase === 'searching' && S.wantFind) scheduleFind();
     if (S.pendingAfterReconnect && S.phase === 'chat') {
       S.pendingAfterReconnect = false;
       endChat('Connection lost', 'You were disconnected from the chat. Jump back in?');
     }
+  });
+
+  sock.on('username-status', (st) => {
+    if (!st || typeof st !== 'object') return;
+    S.unameStatus = st;
+    if (st.available) { S.idRetries = 0; renderUsernameStatus(st); return; }
+    if (st.reason === 'taken') { cycleUserId(); return; } // auto-fix collision with a fresh ID
+    renderUsernameStatus(st);
   });
 
   sock.on('matched', onMatched);
@@ -665,7 +736,7 @@ function bindSocket(sock) {
 
   sock.on('rate-limit', () => toast('Slow down — you are sending messages too fast.'));
 
-  sock.on('error-msg', ({ message } = {}) => {
+  sock.on('error-msg', ({ message, code } = {}) => {
     toast(message || 'Something went wrong.');
     if (S.phase === 'searching') { S.wantFind = false; clearTimeout(S.findTimer); S.findTimer = null; $('btnStart').disabled = false; $('btnStart').textContent = 'Start searching'; showView('lobby'); S.phase = 'lobby'; }
   });
@@ -689,6 +760,8 @@ async function bootSocket() {
   try { await loadSocketIO(); }
   catch (e) { toast(e.message || 'Cannot reach the chat server'); setTimeout(bootSocket, 6000); return; }
   S.socket = io(BACKEND || undefined, {
+    // WebSocket-only matches the server: no polling / sticky sessions needed.
+    transports: ['websocket'], upgrade: false,
     reconnection: true, reconnectionAttempts: Infinity,
     reconnectionDelay: 800, reconnectionDelayMax: 6000, timeout: 20000
   });
@@ -698,19 +771,21 @@ async function bootSocket() {
 /* ═══════════════ lobby interactions ═══════════════ */
 function onStart() {
   $('lobbyErr').textContent = '';
-  const username = $('fUsername').value.trim().slice(0, 24) || 'Stranger';
+  const username = S.userId;
   const age = parseInt($('fAge').value, 10);
   const bio = $('fBio').value.trim().slice(0, 160);
   const gender = $('fGender').value;
   const seeking = $('fSeeking').value || 'everyone';
   S.question = $('fQuestion').value.trim().slice(0, 300);
+  const spyAsker = S.mode === 'spy' && S.spyRole !== 'discuss';
 
+  if (!username) { $('lobbyErr').textContent = 'Your chat ID is missing — reload the page to get a new one.'; return; }
   if (!Number.isInteger(age) || age < 18 || age > 120) { $('lobbyErr').textContent = 'You must be 18–120 years old to enter.'; return; }
   if (!gender) { $('lobbyErr').textContent = 'Select who you are (Man / Woman / Couple / Other).'; return; }
   if (!$('fConsent').checked) { $('lobbyErr').textContent = 'Please confirm you are 18+ and agree to the rules.'; return; }
-  if (S.mode === 'spy' && S.question.length < 5) { $('lobbyErr').textContent = 'Write a question (at least 5 characters) for the two strangers to discuss.'; return; }
+  if (spyAsker && S.question.length < 5) { $('lobbyErr').textContent = 'Write a question (at least 5 characters) for the two strangers to discuss — or switch to “Join as discussant”.'; return; }
 
-  S.profile = { username, age, bio, gender, seeking, interests: S.interests, mode: S.mode, section: S.section, question: S.question, blurFace: S.blurPref };
+  S.profile = { username, age, bio, gender, seeking, interests: S.interests, mode: S.mode, section: S.section, question: S.question, spyRole: S.spyRole, blurFace: S.blurPref };
   saveProfile();
 
   $('btnStart').disabled = true; $('btnStart').textContent = 'Starting…';
@@ -742,7 +817,17 @@ function initUI() {
   function modeChanged() {
     syncModeButtons();
     $('spyBox').classList.toggle('hidden', S.mode !== 'spy');
+    syncSpyRole();
   }
+
+  // spy role: ask a question & watch, or join as one of the two discussants
+  document.querySelectorAll('#spyRoleRow .spy-role').forEach((b) => {
+    b.onclick = () => {
+      S.spyRole = b.dataset.spyrole === 'discuss' ? 'discuss' : 'ask';
+      syncSpyRole(); saveProfile();
+      $('lobbyErr').textContent = '';
+    };
+  });
 
   // section
   document.querySelectorAll('.sec').forEach((b) => {
@@ -817,7 +902,10 @@ function initUI() {
   window.addEventListener('pagehide', () => { if (S.rawStream) for (const t of S.rawStream.getTracks()) t.stop(); });
 
   initShield();
+  assignNewUserId();
+  renderUsernameStatus(null);
   loadProfile();
+  $('fUsername').value = S.userId;
 }
 
 /* ═══════════════ boot ═══════════════ */

@@ -49,9 +49,10 @@
     <div class="setup-grid">
       <div class="card">
         <h3>1 · Your profile <span class="hint">saved on this device only</span></h3>
-        <label>Username
-          <input id="fUsername" type="text" maxlength="24" placeholder="e.g. Luna" autocomplete="off">
+        <label>Your ID <span class="hint">auto-assigned when you open Omingle · unique while online</span>
+          <input id="fUsername" type="text" maxlength="24" readonly tabindex="-1" autocomplete="off" spellcheck="false" aria-describedby="unameStatus">
         </label>
+        <div id="unameStatus" class="uname-status" aria-live="polite">Getting your ID…</div>
         <div class="row2">
           <label>Age
             <input id="fAge" type="number" min="18" max="99" placeholder="18+">
@@ -85,13 +86,18 @@
         <div class="mode-row" id="modeRow">
           <button class="mode active" data-mode="text"><span class="m-ico">💬</span>Text</button>
           <button class="mode" data-mode="video"><span class="m-ico">🎥</span>Video</button>
-          <button class="mode" data-mode="spy"><span class="m-ico">🕵️</span>Spy question</button>
+          <button class="mode" data-mode="spy"><span class="m-ico">🕵️</span>Spy</button>
         </div>
 
         <div id="spyBox" class="hidden">
-          <label>Your question <span class="hint">two strangers will discuss it — you watch</span>
+          <div class="spy-role-row" id="spyRoleRow" role="group" aria-label="Spy mode role">
+            <button type="button" class="spy-role active" data-spyrole="ask">🕵️ Ask &amp; watch</button>
+            <button type="button" class="spy-role" data-spyrole="discuss">💬 Join as discussant</button>
+          </div>
+          <label id="spyQuestionLabel">Your question <span class="hint">two strangers will discuss it — you silently watch</span>
             <input id="fQuestion" type="text" maxlength="300" placeholder="e.g. Is a hotdog a sandwich?">
           </label>
+          <p class="sec-note" id="spyRoleNote"></p>
         </div>
 
         <label>Interests <span class="hint">press Enter to add · powers matching</span>
@@ -116,7 +122,7 @@
   </section>
 
   <section class="how">
-    <div class="how-item"><span class="num">1</span><h4>Set your profile</h4><p>Username, age, bio, gender &amp; who you're into — kept in your browser, never on a server.</p></div>
+    <div class="how-item"><span class="num">1</span><h4>Set your profile</h4><p>You get a fresh unique ID on every visit. Age, bio, gender &amp; who you're into stay in your browser.</p></div>
     <div class="how-item"><span class="num">2</span><h4>We score every candidate</h4><p>Bidirectional gender fit + shared-interest overlap + wait fairness. Best match wins.</p></div>
     <div class="how-item"><span class="num">3</span><h4>Chat privately</h4><p>End-to-end encrypted text, peer-to-peer video. Screenshot-protected. Hit <b>Next</b> anytime.</p></div>
   </section>

@@ -82,6 +82,19 @@ em{font-family:var(--serif);font-style:italic;background:var(--grad);-webkit-bac
 .mode:hover{border-color:rgba(255,255,255,.25)}
 .mode.active{border-color:var(--violet);background:rgba(124,92,255,.16);box-shadow:0 0 0 1px var(--violet), 0 6px 22px rgba(124,92,255,.22)}
 
+/* auto-assigned unique ID */
+#fUsername{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;letter-spacing:.04em;color:#d9d1ff;background:rgba(124,92,255,.09);cursor:default}
+#fUsername:focus{border-color:var(--line);box-shadow:none}
+.uname-status{margin-top:7px;font-size:12.5px;font-weight:600;color:var(--muted);min-height:17px}
+.uname-status.ok{color:var(--ok)}
+.uname-status.warn{color:var(--warn)}
+
+/* spy mode roles */
+.spy-role-row{display:flex;gap:8px;margin-top:12px}
+.spy-role{flex:1;padding:8px 10px;border-radius:12px;border:1px solid var(--line);background:rgba(255,255,255,.03);font-weight:600;font-size:12.5px;transition:all .15s}
+.spy-role:hover{border-color:rgba(255,255,255,.25)}
+.spy-role.active{border-color:var(--warn);background:rgba(255,180,84,.14);box-shadow:0 0 0 1px var(--warn);color:#ffd9a6}
+
 .chips{display:flex;flex-wrap:wrap;gap:7px;margin-top:9px;min-height:4px}
 .chip{display:inline-flex;align-items:center;gap:6px;background:rgba(124,92,255,.16);border:1px solid rgba(124,92,255,.45);color:#d9d1ff;font-size:12.5px;font-weight:600;padding:5px 11px;border-radius:999px}
 .chip button{color:#b7a8ff;font-size:14px;line-height:1;font-weight:700}
@@ -181,6 +194,7 @@ em{font-family:var(--serif);font-style:italic;background:var(--grad);-webkit-bac
   .row2{grid-template-columns:1fr}
   .mode-row{grid-template-columns:1fr}
   .mode{flex-direction:row;justify-content:center;gap:8px}
+  .spy-role-row{flex-direction:column}
   .cipher{display:none}
   .chat-actions{gap:6px}
 }
