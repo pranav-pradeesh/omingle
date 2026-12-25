@@ -84,7 +84,17 @@ em{font-family:var(--serif);font-style:italic;background:var(--grad);-webkit-bac
 .seek-online.ok{color:var(--ok)}
 .seek-online.warn{color:var(--warn)}
 
-.hero{position:relative;text-align:center;padding:70px 20px 44px;max-width:900px;margin:0 auto;overflow:visible}
+.online-breakdown{display:flex;align-items:center;justify-content:center;gap:10px 16px;flex-wrap:wrap;max-width:1060px;margin:0 auto 24px;padding:0 20px}
+.ob-title{display:inline-flex;align-items:center;gap:7px;font-size:11.5px;font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:var(--dim)}
+.ob-list{display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap}
+.ob-item{display:inline-flex;align-items:center;gap:7px;font-size:12.5px;font-weight:600;color:var(--muted);padding:6px 13px;border-radius:999px;border:1px solid var(--line);background:var(--surface);font-variant-numeric:tabular-nums;transition:border-color .15s,background .15s,color .15s}
+.ob-item b{font-weight:800;color:var(--text);font-size:13.5px}
+.ob-item.zero{opacity:.62}
+.ob-item.zero b{color:var(--dim)}
+.ob-item.active{border-color:rgba(124,92,255,.65);background:rgba(124,92,255,.14);color:#d9d1ff}
+.ob-item.active b{color:#fff}
+
+.hero{position:relative;text-align:center;padding:70px 20px 28px;max-width:900px;margin:0 auto;overflow:visible}
 .orb{position:absolute;left:50%;top:44%;width:min(78vw,640px);aspect-ratio:1;transform:translate(-50%,-50%);border-radius:50%;filter:blur(70px);opacity:.5;pointer-events:none;z-index:-1;
   background:radial-gradient(circle at 32% 30%,#7c5cff 0%,transparent 58%),radial-gradient(circle at 70% 66%,#ff5c8a 0%,transparent 55%),radial-gradient(circle at 50% 82%,#35d0ff 0%,transparent 48%);
   animation:float 13s ease-in-out infinite alternate}
@@ -233,5 +243,7 @@ em{font-family:var(--serif);font-style:italic;background:var(--grad);-webkit-bac
 }
 @media (max-width:560px){
   .top-badges{flex-wrap:wrap;justify-content:flex-end}
+  .online-breakdown{padding:0 14px;margin-bottom:18px}
+  .ob-item{font-size:12px;padding:5px 11px}
 }
 @media print{body *{display:none !important}}

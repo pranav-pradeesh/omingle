@@ -504,6 +504,24 @@ function renderOnlineUI() {
   const hint = $('seekOnline');
   const notice = $('searchNotice');
   const info = selectedOnlineInfo();
+  // Per-gender live breakdown on the home page (excludes yourself, same as the hint).
+  const seeking = ($('fSeeking') && $('fSeeking').value) || 'everyone';
+  const activeTarget = SEEK_TARGET[seeking] || null;
+  for (const [g, id] of Object.entries({ man: 'ogMan', woman: 'ogWoman', couple: 'ogCouple', other: 'ogOther' })) {
+    const el = $(id);
+    if (!el) continue;
+    let n = null;
+    if (st) {
+      n = Math.max(0, Number((st.byGender || {})[g]) || 0);
+      if (S.admission === 'admitted' && st.you && st.you.gender === g) n = Math.max(0, n - 1);
+    }
+    el.textContent = n === null ? '…' : String(n);
+    const item = el.closest('.ob-item');
+    if (item) {
+      item.classList.toggle('zero', n === 0);
+      item.classList.toggle('active', n !== null && activeTarget === g);
+    }
+  }
   if (hint) {
     if (!info) { hint.textContent = ''; hint.className = 'seek-online'; }
     else if (info.count > 0) {
